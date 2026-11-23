@@ -67,7 +67,7 @@ def part1():
 
 def part2():
     fig, bg = canvas()
-    title_block(bg, "初期市場を取ったのに巨大資本に奪われた企業は、\n何を間違えたのか", "失敗 13 社の主因。9 社は巨大資本が「配布」を握っていた", size=34)
+    title_block(bg, "誰でもソフトウェアを作れる時代に、\n失敗した企業のMOAT(堀)には何が欠けていたのか", "失敗 13 社の主因。9 社は巨大資本が「配布」を握っていた", size=34)
     hbar(fig, ["配布網に同じ機能を載せた模倣", "プラットフォームの方針変更", "既存製品への無料同梱", "資本戦で持久できず", "単機能のまま吸収", "技術シフトに遅れ"], [5, 3, 1, 2, 1, 1], [ORANGE] * 3 + [MUTED] * 3)
     series_tag(bg, "MOAT分析 part2 ｜ 成功・失敗 66 事例の比較")
     fig.savefig(OUT / "2026-11-16-note-moat-part2-how-leaders-lost.png", dpi=DPI, facecolor=PAPER)
