@@ -1,4 +1,4 @@
-"""note 記事「誰でも作れる時代の堀」part1〜4 のヘッダー画像（1280×670）。
+"""note 記事「MOAT分析」part1〜4 のヘッダー画像（1280×670）。
 
 数値は research_notes/MOAT 成功失敗事例分析/cross_case_coding.md のものだけを使う。
 実行: venv/bin/python docs/articles/headers/make_moat_headers.py
@@ -58,9 +58,9 @@ def hbar(fig, labels, vals, colors, rect=(0.30, 0.11, 0.62, 0.46), unit=" 件"):
 
 def part1():
     fig, bg = canvas()
-    title_block(bg, "誰でも作れる時代に、\n巨大資本に勝った企業は何を堀にしたのか", "成功 16 社の主な堀。「機能の優位・開発速度」は 0 件だった")
+    title_block(bg, "誰でもソフトウェアを作れる時代に、\n成功した企業は何をMOAT(堀)にしたのか", "成功 16 社の主な堀。「機能の優位・開発速度」は 0 件だった")
     hbar(fig, ["両面ネットワーク効果", "ワークフローのスイッチングコスト", "業務記録のスイッチングコスト", "カウンターポジショニング", "直接ネットワーク効果", "ブランド", "機能の優位・開発速度"], [5, 3, 3, 2, 2, 1, 0], [BLUE] * 6 + [ORANGE])
-    series_tag(bg, "誰でも作れる時代の堀 part1 ｜ 成功・失敗 66 事例の比較")
+    series_tag(bg, "MOAT分析 part1 ｜ 成功・失敗 66 事例の比較")
     fig.savefig(OUT / "2026-11-16-note-moat-part1-what-winners-built.png", dpi=DPI, facecolor=PAPER)
     plt.close(fig)
 
@@ -69,7 +69,7 @@ def part2():
     fig, bg = canvas()
     title_block(bg, "初期市場を取ったのに巨大資本に奪われた企業は、\n何を間違えたのか", "失敗 13 社の主因。9 社は巨大資本が「配布」を握っていた", size=34)
     hbar(fig, ["配布網に同じ機能を載せた模倣", "プラットフォームの方針変更", "既存製品への無料同梱", "資本戦で持久できず", "単機能のまま吸収", "技術シフトに遅れ"], [5, 3, 1, 2, 1, 1], [ORANGE] * 3 + [MUTED] * 3)
-    series_tag(bg, "誰でも作れる時代の堀 part2 ｜ 成功・失敗 66 事例の比較")
+    series_tag(bg, "MOAT分析 part2 ｜ 成功・失敗 66 事例の比較")
     fig.savefig(OUT / "2026-11-16-note-moat-part2-how-leaders-lost.png", dpi=DPI, facecolor=PAPER)
     plt.close(fig)
 
@@ -89,7 +89,7 @@ def part3():
     for sp in ax.spines.values():
         sp.set_visible(False)
     ax.set_facecolor(PAPER)
-    series_tag(bg, "誰でも作れる時代の堀 part3 ｜ 成功・失敗 66 事例の比較")
+    series_tag(bg, "MOAT分析 part3 ｜ 成功・失敗 66 事例の比較")
     fig.savefig(OUT / "2026-11-16-note-moat-part3-hr-industry.png", dpi=DPI, facecolor=PAPER)
     plt.close(fig)
 
@@ -112,7 +112,7 @@ def part4():
         sp.set_visible(False)
     ax.set_facecolor(PAPER)
     bg.text(128, 420, "Stack Overflow の月間質問数（対数軸）: ピークの 1% 未満に", fontsize=14, color=MUTED)
-    series_tag(bg, "誰でも作れる時代の堀 part4（最終回）｜ 成功・失敗 66 事例の比較")
+    series_tag(bg, "MOAT分析 part4（最終回）｜ 成功・失敗 66 事例の比較")
     fig.savefig(OUT / "2026-11-16-note-moat-part4-ai-era-and-lessons.png", dpi=DPI, facecolor=PAPER)
     plt.close(fig)
 
