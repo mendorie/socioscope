@@ -115,7 +115,7 @@ def fig4_exit_vs_peak():
     ax.axhline(1, color=DARK, linewidth=0.8, linestyle="--")
     ax.text(4.4, 1.15, "ピーク評価額と同じ", fontsize=8, color=DARK, ha="right")
     for i, r in enumerate(ratio):
-        label = f"{r:.1f} 倍" if r >= 0.5 else (f"約 1/{round(1/r)}" if r > 1e-3 else "約 1/16 万")
+        label = f"{r:.1f} 倍" if r >= 0.5 else (f"約 1/{round(1/r)}" if r > 1e-3 else "約 1/1.6 万")
         ax.text(i, r * 1.3, label, ha="center", fontsize=9, color=DARK)
     ax.set_ylabel("売却額 ÷ ピーク評価額（対数軸）")
     ax.set_title("売却額はピーク評価額を大きく下回る。上回ったのは買収側の戦略で値がついた Slack だけ")
