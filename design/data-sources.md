@@ -84,6 +84,15 @@
 | 財務省 令和 7 年度 一般会計歳入歳出予算（衆参修正後）PDF、歳費法・秘書給与法（e-Gov 法令 API v1 XML） | 歳出の所管別内訳（国会 1,315 億円、合計 115.2 兆円）、議員 1 人当たり法定経費（parliament-size H5） | PDF（AES 暗号化だが空パスワードで pypdf が読める）/ `laws.e-gov.go.jp/api/1/lawdata/<law_id>` | 政府標準利用規約（第 2.0 版） | **採用**（parliament-size、2026-10-27。`marts/jp_budget_by_organ`。法定額は `jp_member_costs.csv` に手入力） |
 | 衆議院 HP「衆議院議員定数の変遷」（1946–2004）＋ 法令、e-Stat 人口推計 長期時系列 表 1（1920–2000） | 定数の時系列 1890–2022（手入力表 `jp_seats_history.csv`）、総人口 1920–2000（parliament-size H6） | HTML（Shift_JIS）/ `file-download?statInfId=000000090261&fileKind=0`（xlsx、appId 不要） | 政府標準利用規約 2.0 | **採用**（parliament-size、2026-10-27。`marts/jp_population_longterm`。2001 年以降の人口は IPU Parline） |
 | e-Stat 令和 2 年国勢調査 人口等基本集計 表 2-1 | 都道府県別 国籍総数・日本人 人口（parliament-size H4b: アダムズ方式の基礎人口） | `file-download?statInfId=000032142404&fileKind=0`（xlsx、appId 不要） | 政府標準利用規約 2.0 | **採用**（parliament-size、2026-10-27。`marts/jp_census2020_prefecture`） |
+| 警察庁 犯罪統計書「令和◯年の犯罪」 | 罪種別 認知件数・検挙件数・検挙人員、都道府県別、年齢・男女別、外国人関係の表（crime-japan H1・H2・H4・H5） | 表ごとの xlsx（`npa.go.jp/toukei/soubunkan/R07/excel/R07_NNN.xlsx`、2000–2025 年版、鍵不要）。一覧ページは文字化けして表題未確認 | 警察庁サイトの利用規約 未確認 | 候補（crime-japan、2026-11-28 調査。表の中身は未確認） |
+| 警察白書 第 4 章 図表 | 来日外国人の検挙件数・人員の 10 年推移、国籍別、在留資格別 刑法犯検挙人員（crime-japan H3・H4） | 図表ごとの Excel・CSV（`npa.go.jp/hakusyo/r08/…`、鍵不要） | 未確認 | 候補（crime-japan） |
+| e-Stat 犯罪統計（警察庁、`toukei=00130001`） | 年次確定値・月次累計、2015–2026（crime-japan H1・H2） | CSV・PDF（appId 不要の直接ダウンロード） | 政府標準利用規約 2.0 | 候補（crime-japan） |
+| 法務省 犯罪白書 | 刑法犯 認知件数・検挙人員・検挙率（昭和 21 年–）（crime-japan H1） | 図表ごとの xlsx（`1-1-1-1.xlsx` 等） | 未確認 | 候補（crime-japan。外国人の章の表は未確認） |
+| e-Stat 在留外国人統計（出入国在留管理庁、`toukei=00250012`） | 国籍 × 年齢 × 男女、都道府県 × 年齢 × 男女、在留資格別 在留外国人数（crime-japan H3・H4・H5） | xlsx（`file-download?statInfId=…`、appId 不要） | 政府標準利用規約 2.0 | 候補（crime-japan。CSV の有無、2012 年制度変更前後の接続は未確認） |
+| 内閣府「治安に関する世論調査」 | ここ 10 年の治安の変化、悪化の理由（2004・2006・2012・2017 ほか）（crime-japan H6） | `survey.gov-online.go.jp`（報告書 PDF、集計表の形式 未確認） | 未確認 | 候補（crime-japan） |
+| 警察庁「治安に関するアンケート調査」 | 体感治安、ここ 10 年の変化、悪化の理由（15 歳以上 5,000 人のインターネット調査、近年毎年）（crime-japan H6） | 「令和◯年の犯罪情勢」PDF に掲載 | 未確認 | 候補（crime-japan。開始年 未確認） |
+| 法務総合研究所「犯罪被害実態（暗数）調査」 | 被害申告率、居住地域の犯罪不安、日本の治安の認識（第 6 回 2024 年、過去 5 回）（crime-japan H6c） | 研究部報告 PDF | 未確認 | 候補（crime-japan） |
+| 日工組社会安全研究財団「犯罪に対する不安感等に関する調査研究」 | 犯罪不安（2002–2018、3〜4 年おき）（crime-japan H6 補助） | 報告書 PDF | 財団の著作物 → 引用のみ | 候補（crime-japan） |
 
 ## 採用ソースの記録
 
