@@ -4,8 +4,9 @@ import pytest
 
 from socioscope_core.core.pipeline import Context, Stage
 from socioscope_core.testing.fakes import FakeFetcher, InMemoryRawStore, InMemoryTableStore
-from theme_crime_japan import jinsui, moj, npa, nyukan, sotai, survey, zairyu
+from theme_crime_japan import eijusha, jinsui, moj, npa, nyukan, sotai, survey, zairyu
 from theme_crime_japan.pipeline import (
+    EIJUSHA_TABLE,
     FOREIGN_TABLE,
     HAKUSHO_CHIAN_TABLE,
     JINSUI_AGE_TABLE,
@@ -77,7 +78,7 @@ def npa_ctx(fx: SimpleNamespace, **extra: bytes) -> Context:
 def others() -> list[str]:
     """Raw names of every file the fake fetcher does not serve (all but 警察庁 R07 表 3・129)."""
     names = [npa.raw_name(e, k) for e in npa.EDITIONS if e != "R07" for k in npa.keys(e)]
-    names += [npa.raw_name("R07", "age"), sotai.RAW_NAME, survey.RAW_NAME]
+    names += [npa.raw_name("R07", "age"), sotai.RAW_NAME, survey.RAW_NAME, eijusha.RAW_NAME]
     names += [moj.raw_name(k) for k in moj.tables()]
     names += [nyukan.raw_stem(y) for y in nyukan.years()]  # 拡張子は取得した中身で決まる
     names += [jinsui.raw_name(k) for k in jinsui_keys()]
@@ -1717,3 +1718,156 @@ def test_mart_does_not_read_the_survey_tables(vfx: SimpleNamespace) -> None:
     result = PIPELINE.run(Stage.MART, ctx)
 
     assert result.written == () and PANEL_TABLE not in ctx.tables.list_tables()
+
+
+# ---- npa_hakusho_r08: 警察白書 令和 8 年版 図表 4-10（永住者の検挙状況の推移）------------------
+
+
+def eijusha_ctx(
+    fx: SimpleNamespace, efx: SimpleNamespace, payload: bytes | None = None, *, bump: int = 0
+) -> Context:
+    """図表 4-10 の xlsx と、照合先の犯罪統計書 令和 7 年版（年次別 外国人は 2016–2025 年）。"""
+    foreign = fx.foreign_sheet(129, efx.YEARS, bump=bump)
+    responses = {
+        npa.url("R07", "offenses"): fx.xlsx_bytes(fx.offense_sheets()),
+        npa.url("R07", "foreign"): fx.xlsx_bytes(foreign),
+        eijusha.URL: efx.xlsx() if payload is None else payload,
+    }
+    return Context(
+        fetcher=FakeFetcher(responses),
+        raw=InMemoryRawStore(),
+        tables=InMemoryTableStore(),
+        sources=frozenset({npa.SOURCE, eijusha.SOURCE}),
+    )
+
+
+def only_eijusha(ctx: Context) -> Context:
+    return Context(
+        fetcher=ctx.fetcher, raw=ctx.raw, tables=ctx.tables, sources=frozenset({eijusha.SOURCE})
+    )
+
+
+def test_fetch_stores_the_permanent_resident_table_once_with_licence(
+    fx: SimpleNamespace, efx: SimpleNamespace
+) -> None:
+    ctx = only_eijusha(eijusha_ctx(fx, efx))
+
+    result = PIPELINE.run(Stage.FETCH, ctx)
+    again = PIPELINE.run(Stage.FETCH, ctx)
+
+    assert result.written == ("crime-japan/npa_hakusho_r08/R08_hakusho_cc4z00100.xlsx",)
+    assert result.skipped == () and again.written == ()
+    assert ctx.fetcher.requested == [eijusha.URL]  # type: ignore[attr-defined]
+    (record,) = ctx.raw.records()
+    assert (record.url, record.license) == (eijusha.URL, "PDL1.0（出典：警察庁ウェブサイト）")
+    assert any("R08_hakusho_cc4z00100.xlsx" in n and "already in raw" in n for n in again.notes)
+
+
+def test_fetch_does_not_store_a_permanent_resident_payload_that_is_not_xlsx(
+    fx: SimpleNamespace, efx: SimpleNamespace
+) -> None:
+    ctx = only_eijusha(eijusha_ctx(fx, efx, b"<html>Access Denied</html>"))
+
+    result = PIPELINE.run(Stage.FETCH, ctx)
+
+    assert result.written == () and ctx.raw.records() == []
+    assert result.skipped == ("R08_hakusho_cc4z00100.xlsx: non-xlsx payload",)
+
+
+def test_stage_writes_the_permanent_resident_table(
+    fx: SimpleNamespace, efx: SimpleNamespace
+) -> None:
+    ctx = eijusha_ctx(fx, efx)
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == (OFFENSES_TABLE, FOREIGN_TABLE, EIJUSHA_TABLE)
+    assert EIJUSHA_TABLE == "staged/npa/hakusho_r08_eijusha"
+    rows = ctx.tables.read_table(EIJUSHA_TABLE)
+    assert len(rows) == 60 and tuple(rows[0]) == eijusha.COLUMNS
+    assert {r["year"] for r in rows} == set(efx.YEARS)
+
+
+def test_stage_checks_the_permanent_resident_table_against_the_staged_yearbook(
+    fx: SimpleNamespace, efx: SimpleNamespace
+) -> None:
+    # 犯罪統計書の staged が先にあれば、図表 4-10 だけの stage でも照合して書ける
+    ctx = eijusha_ctx(fx, efx)
+    PIPELINE.run(Stage.FETCH, ctx)
+    PIPELINE.run(Stage.STAGE, ctx)
+    ctx.tables.write_table(EIJUSHA_TABLE, [{"iso3": "stale"}])
+
+    result = PIPELINE.run(Stage.STAGE, only_eijusha(ctx))
+
+    assert result.written == (EIJUSHA_TABLE,) and result.skipped == ()
+    assert len(ctx.tables.read_table(EIJUSHA_TABLE)) == 60
+
+
+def test_stage_does_not_write_the_permanent_resident_table_without_the_staged_yearbook(
+    fx: SimpleNamespace, efx: SimpleNamespace
+) -> None:
+    ctx = only_eijusha(eijusha_ctx(fx, efx))
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == ()
+    assert any(
+        s.startswith(f"{EIJUSHA_TABLE}: cannot be checked") and FOREIGN_TABLE in s
+        for s in result.skipped
+    )
+    assert ctx.tables.list_tables() == []
+
+
+def test_stage_does_not_write_a_permanent_resident_table_that_exceeds_other_foreigners(
+    fx: SimpleNamespace, efx: SimpleNamespace
+) -> None:
+    # 2020 年: その他の外国人の刑法犯検挙人員（合成値 500 + 2020）を 1 人上回る
+    over = {
+        ("penal_code", "arrested_persons", 2020): 2521,
+        ("all", "arrested_persons", 2020): 2521
+        + efx.value("special_law", "arrested_persons", 2020),
+    }
+    ctx = eijusha_ctx(fx, efx, efx.xlsx(over))
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == (OFFENSES_TABLE, FOREIGN_TABLE)
+    (reason,) = [s for s in result.skipped if s.startswith(f"{EIJUSHA_TABLE}: check failed")]
+    assert "penal_code 2020" in reason and "2521" in reason and "2520" in reason
+    assert EIJUSHA_TABLE not in ctx.tables.list_tables()
+
+
+def test_stage_skips_a_permanent_resident_table_whose_layout_is_not_recognised(
+    fx: SimpleNamespace, efx: SimpleNamespace
+) -> None:
+    sheets = efx.sheets()
+    sheets[efx.SHEET][2][6] = "令和2"
+    ctx = eijusha_ctx(fx, efx, fx.xlsx_bytes(sheets))
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert any(
+        s.startswith("R08_hakusho_cc4z00100.xlsx: layout not recognised") for s in result.skipped
+    )
+    assert EIJUSHA_TABLE not in ctx.tables.list_tables()
+
+
+def test_mart_does_not_read_the_permanent_resident_table(
+    fx: SimpleNamespace, efx: SimpleNamespace
+) -> None:
+    ctx = eijusha_ctx(fx, efx)
+    for stage in (Stage.FETCH, Stage.STAGE):
+        PIPELINE.run(stage, ctx)
+    PIPELINE.run(Stage.MART, ctx)
+    before = ctx.tables.read_table(PANEL_TABLE)
+    ctx.tables.write_table(EIJUSHA_TABLE, [{"iso3": "changed"}])
+
+    result = PIPELINE.run(Stage.MART, ctx)
+
+    assert result.written == (PANEL_TABLE,)
+    assert ctx.tables.read_table(PANEL_TABLE) == before
+    assert not [r for r in before if r["source"] == eijusha.SOURCE]

@@ -8,7 +8,7 @@ run. Sources are adopted one by one after `/new-source` checks licence and table
 
 from socioscope_core.core.pipeline import Context, Stage, StageResult
 from socioscope_core.ports.fetcher import FetchError
-from theme_crime_japan import jinsui, moj, npa, nyukan, sotai, survey, zairyu
+from theme_crime_japan import eijusha, jinsui, moj, npa, nyukan, sotai, survey, zairyu
 
 THEME = "crime-japan"
 PANEL_TABLE = "marts/crime_japan_panel"
@@ -54,6 +54,7 @@ def fetch(ctx: Context) -> StageResult:
     written, skipped, notes = _fetch_zairyu(ctx, written, skipped, notes)
     written, skipped, notes = _fetch_nyukan(ctx, written, skipped, notes)
     written, skipped, notes = _fetch_survey(ctx, written, skipped, notes)
+    written, skipped, notes = _fetch_eijusha(ctx, written, skipped, notes)
     return StageResult(
         stage=Stage.FETCH, written=tuple(written), skipped=tuple(skipped), notes=tuple(notes)
     )
@@ -71,6 +72,7 @@ def stage(ctx: Context, manual: survey.ManualTables | None = None) -> StageResul
     written, skipped = _stage_zairyu(ctx, written, skipped)
     written, skipped = _stage_nyukan(ctx, written, skipped)
     written, skipped = _stage_survey(ctx, manual, written, skipped)
+    written, skipped = _stage_eijusha(ctx, written, skipped)
     return StageResult(stage=Stage.STAGE, written=tuple(written), skipped=tuple(skipped))
 
 
@@ -865,4 +867,73 @@ def _stage_nyukan(
     if rows:
         ctx.tables.write_table(NYUKAN_TABLE, rows)
         written.append(NYUKAN_TABLE)
+    return written, skipped
+
+
+# ---- npa_hakusho_r08: 警察白書 令和 8 年版 図表 4-10（永住者の検挙状況の推移）------------------
+
+# staged だけ（R3b の点検「永住者のみの版」の分子。mart は読まない）。
+EIJUSHA_TABLE = "staged/npa/hakusho_r08_eijusha"
+
+
+def _fetch_eijusha(
+    ctx: Context, written: list[str], skipped: list[str], notes: list[str]
+) -> tuple[list[str], list[str], list[str]]:
+    if not ctx.wants(eijusha.SOURCE):
+        return written, skipped, notes
+    name = eijusha.RAW_NAME
+    if ctx.raw.get(theme=THEME, source=eijusha.SOURCE, name=name) is not None:
+        # One figure of a published white paper: one download, not one per run.
+        notes.append(f"hakusho_r08: {name} already in raw, not fetched again")
+        return written, skipped, notes
+    try:
+        payload = ctx.fetcher.fetch(eijusha.URL)
+    except FetchError as e:
+        skipped.append(f"{name}: {e}")
+        return written, skipped, notes
+    if not payload.startswith(_XLSX_MAGIC):
+        # An error page served with HTTP 200 must not enter raw / the manifest.
+        skipped.append(f"{name}: non-xlsx payload")
+        return written, skipped, notes
+    rec = ctx.raw.put(
+        theme=THEME,
+        source=eijusha.SOURCE,
+        name=name,
+        url=eijusha.URL,
+        license=eijusha.LICENSE,
+        payload=payload,
+    )
+    written.append(rec.relative_path)
+    return written, skipped, notes
+
+
+def _stage_eijusha(
+    ctx: Context, written: list[str], skipped: list[str]
+) -> tuple[list[str], list[str]]:
+    if not ctx.wants(eijusha.SOURCE):
+        return written, skipped
+    name = eijusha.RAW_NAME
+    payload = ctx.raw.get(theme=THEME, source=eijusha.SOURCE, name=name)
+    if payload is None:
+        skipped.append(f"{name}: raw missing (run fetch)")
+        return written, skipped
+    try:
+        rows = eijusha.parse(npa.workbook_sheets(payload, "xlsx"))
+    except ValueError as e:
+        skipped.append(f"{name}: layout not recognised ({e})")
+        return written, skipped
+    # 別の公表物（犯罪統計書の年次別 外国人）の「その他の外国人」を上回らないときだけ書く。
+    if FOREIGN_TABLE not in ctx.tables.list_tables():
+        skipped.append(
+            f"{EIJUSHA_TABLE}: cannot be checked, not written "
+            f"({FOREIGN_TABLE} missing: run stage for {npa.SOURCE} first)"
+        )
+        return written, skipped
+    try:
+        eijusha.check_against_foreign(rows, ctx.tables.read_table(FOREIGN_TABLE))
+    except ValueError as e:
+        skipped.append(f"{EIJUSHA_TABLE}: check failed, not written ({e})")
+        return written, skipped
+    ctx.tables.write_table(EIJUSHA_TABLE, rows)
+    written.append(EIJUSHA_TABLE)
     return written, skipped

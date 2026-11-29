@@ -1433,3 +1433,54 @@ def nfx() -> SimpleNamespace:
         sheet=nyukan_sheet,
         narrow_sheet=nyukan_narrow_sheet,
     )
+
+
+# ---- 警察白書 令和 8 年版 図表 4-10 永住者の検挙状況の推移（実ファイルの様式、値は合成）--------
+
+EIJUSHA_YEARS = tuple(range(2016, 2026))
+EIJUSHA_SHEET = "4-10"
+EIJUSHA_HEAD: list[object] = ["平成28", 29, 30, "令和元", 2, 3, 4, 5, 6, 7]
+EIJUSHA_CORNER = "\u3000" * 20 + "年次\n区分"
+
+
+def eijusha_value(law: str, metric: str, year: int) -> int:
+    """検挙人員は foreign_sheet() の「その他の外国人」（刑法犯 500 + 年、特別法犯 250 + 年）より
+    小さく、総検挙 = 刑法犯 + 特別法犯。"""
+    if law == "all":
+        return sum(eijusha_value(w, metric, year) for w in ("penal_code", "special_law"))
+    persons = (400 if law == "penal_code" else 100) + (year - 2016)
+    return persons + (50 if metric == "cleared_cases" else 0)
+
+
+def eijusha_sheets(over: dict[tuple[str, str, int], object] | None = None) -> dict[str, Rows]:
+    """令和 8 年版 図表 4-10 のシート。*over* = {(law, metric, year): セルの値} で差し替える。"""
+    over = over or {}
+
+    def line(labels: list[object], law: str, metric: str) -> list[object]:
+        cells = [over.get((law, metric, y), eijusha_value(law, metric, y)) for y in EIJUSHA_YEARS]
+        return [*labels, *cells]
+
+    rows: Rows = [
+        ["図表4-10 永住者の検挙状況の推移（平成28年～令和7年）", *[None] * 12],
+        [None] * 13,
+        [EIJUSHA_CORNER, None, None, *EIJUSHA_HEAD],
+        line(["総検挙", None, "件数（件）"], "all", "cleared_cases"),
+        line([None, None, "人員（人）"], "all", "arrested_persons"),
+        line([None, "刑法犯", "件数（件）"], "penal_code", "cleared_cases"),
+        line([None, None, "人員（人）"], "penal_code", "arrested_persons"),
+        line([None, "特別法犯", "件数（件）"], "special_law", "cleared_cases"),
+        line([None, None, "人員（人）"], "special_law", "arrested_persons"),
+    ]
+    return {EIJUSHA_SHEET: rows}
+
+
+@pytest.fixture
+def efx() -> SimpleNamespace:
+    """Builders for 警察白書 令和 8 年版 図表 4-10."""
+    return SimpleNamespace(
+        YEARS=EIJUSHA_YEARS,
+        SHEET=EIJUSHA_SHEET,
+        value=eijusha_value,
+        sheets=eijusha_sheets,
+        xlsx=lambda over=None: xlsx_bytes(eijusha_sheets(over)),
+    )
