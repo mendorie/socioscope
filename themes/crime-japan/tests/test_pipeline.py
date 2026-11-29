@@ -4,9 +4,11 @@ import pytest
 
 from socioscope_core.core.pipeline import Context, Stage
 from socioscope_core.testing.fakes import FakeFetcher, InMemoryRawStore, InMemoryTableStore
-from theme_crime_japan import npa
+from theme_crime_japan import moj, npa
 from theme_crime_japan.pipeline import (
     FOREIGN_TABLE,
+    MOJ_OFFENSES_TABLE,
+    MOJ_TOTALS_TABLE,
     OFFENSES_TABLE,
     PANEL_COLUMNS,
     PANEL_TABLE,
@@ -59,8 +61,9 @@ def npa_ctx(fx: SimpleNamespace, **extra: bytes) -> Context:
 
 
 def others() -> list[str]:
-    """Raw names of every edition file the fake fetcher does not serve (all but R07)."""
-    return sorted(npa.raw_name(e, k) for e in npa.EDITIONS if e != "R07" for k in npa.keys(e))
+    """Raw names of every file the fake fetcher does not serve (all but 警察庁 R07)."""
+    names = [npa.raw_name(e, k) for e in npa.EDITIONS if e != "R07" for k in npa.keys(e)]
+    return sorted(names + [moj.raw_name(k) for k in moj.tables()])
 
 
 def test_fetch_does_not_download_a_workbook_that_is_already_in_raw(fx: SimpleNamespace) -> None:
@@ -247,3 +250,146 @@ def test_build_panel_keeps_offence_category_and_group_apart() -> None:
 def test_build_panel_rejects_duplicate_keys() -> None:
     with pytest.raises(ValueError, match="duplicate panel key"):
         build_panel([row(), row(value=2)])
+
+
+# ---- moj_hakusho: 法務省 犯罪白書 資料 1-1・1-2 ---------------------------------------------
+
+
+def moj_ctx(fx: SimpleNamespace, mfx: SimpleNamespace, **extra: bytes) -> Context:
+    """Fetcher that serves the two 犯罪白書 workbooks only, restricted to that source."""
+    responses = {
+        moj.url("totals"): fx.xlsx_bytes(mfx.totals_sheets()),
+        moj.url("offenses"): fx.xlsx_bytes(mfx.offense_sheets()),
+    }
+    responses.update(extra)
+    return Context(
+        fetcher=FakeFetcher(responses),
+        raw=InMemoryRawStore(),
+        tables=InMemoryTableStore(),
+        sources=frozenset({moj.SOURCE}),
+    )
+
+
+def test_fetch_stores_the_white_paper_tables_with_licence(
+    fx: SimpleNamespace, mfx: SimpleNamespace
+) -> None:
+    ctx = moj_ctx(fx, mfx)
+
+    result = PIPELINE.run(Stage.FETCH, ctx)
+
+    assert result.written == (
+        "crime-japan/moj_hakusho/R07_shiryo1-1.xlsx",
+        "crime-japan/moj_hakusho/R07_shiryo1-2.xlsx",
+    )
+    assert result.skipped == ()
+    records = ctx.raw.records()
+    assert [r.url for r in records] == [moj.url("totals"), moj.url("offenses")]
+    assert {r.license for r in records} == {"PDL1.0（出典：法務省ウェブサイト）"}
+
+
+def test_fetch_does_not_download_a_white_paper_table_twice(
+    fx: SimpleNamespace, mfx: SimpleNamespace
+) -> None:
+    ctx = moj_ctx(fx, mfx)
+    PIPELINE.run(Stage.FETCH, ctx)
+    first = len(ctx.fetcher.requested)
+
+    again = PIPELINE.run(Stage.FETCH, ctx)
+
+    assert len(ctx.fetcher.requested) == first == 2
+    assert again.written == ()
+    assert any("R07_shiryo1-1.xlsx" in n and "already in raw" in n for n in again.notes)
+
+
+def test_fetch_does_not_store_a_white_paper_payload_that_is_not_xlsx(
+    fx: SimpleNamespace, mfx: SimpleNamespace
+) -> None:
+    ctx = moj_ctx(fx, mfx, **{moj.url("offenses"): b"<html>403 Forbidden</html>"})
+
+    result = PIPELINE.run(Stage.FETCH, ctx)
+
+    assert result.written == ("crime-japan/moj_hakusho/R07_shiryo1-1.xlsx",)
+    assert any(s.startswith("R07_shiryo1-2.xlsx: non-xlsx payload") for s in result.skipped)
+    assert [r.name for r in ctx.raw.records()] == ["R07_shiryo1-1.xlsx"]
+
+
+def test_stage_writes_the_white_paper_tables(fx: SimpleNamespace, mfx: SimpleNamespace) -> None:
+    ctx = moj_ctx(fx, mfx)
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == (MOJ_TOTALS_TABLE, MOJ_OFFENSES_TABLE)
+    assert MOJ_TOTALS_TABLE == "staged/moj/hakusho_totals"
+    assert MOJ_OFFENSES_TABLE == "staged/moj/hakusho_offenses"
+    assert result.skipped == ()
+    totals = ctx.tables.read_table(MOJ_TOTALS_TABLE)
+    assert len(totals) == 45 and tuple(totals[0]) == moj.TOTALS_COLUMNS
+    offenses = ctx.tables.read_table(MOJ_OFFENSES_TABLE)
+    assert len(offenses) == 45 * 9 and tuple(offenses[0]) == moj.OFFENSES_COLUMNS
+
+
+def test_stage_skips_a_white_paper_table_whose_layout_is_not_recognised(
+    fx: SimpleNamespace, mfx: SimpleNamespace
+) -> None:
+    sheets = mfx.totals_sheets()
+    del sheets["資料1-1②"]
+    ctx = moj_ctx(fx, mfx, **{moj.url("totals"): fx.xlsx_bytes(sheets)})
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == (MOJ_OFFENSES_TABLE,)
+    assert any(s.startswith("R07_shiryo1-1.xlsx: layout not recognised") for s in result.skipped)
+
+
+def test_mart_adds_the_white_paper_years_to_the_panel(
+    fx: SimpleNamespace, mfx: SimpleNamespace
+) -> None:
+    ctx = moj_ctx(fx, mfx)
+    for stage in (Stage.FETCH, Stage.STAGE):
+        PIPELINE.run(stage, ctx)
+
+    result = PIPELINE.run(Stage.MART, ctx)
+
+    assert result.written == (PANEL_TABLE,) and result.skipped == ()
+    panel = ctx.tables.read_table(PANEL_TABLE)
+    # 5 categories × 3 metrics × 1954–1995 年 + 総人口 1954–1998 年
+    assert len(panel) == 5 * 3 * 42 + 45
+    assert {r["source"] for r in panel} == {
+        "moj_hakusho",
+        "moj_hakusho_def1965",
+        "moj_hakusho_def1955",
+    }
+    assert panel == build_panel(panel)
+
+
+def test_mart_without_one_white_paper_table_adds_no_rows_from_it(
+    fx: SimpleNamespace, mfx: SimpleNamespace
+) -> None:
+    ctx = moj_ctx(fx, mfx, **{moj.url("offenses"): b"<html></html>"})
+    for stage in (Stage.FETCH, Stage.STAGE):
+        PIPELINE.run(stage, ctx)
+
+    result = PIPELINE.run(Stage.MART, ctx)
+
+    assert result.written == ()
+    assert any(MOJ_OFFENSES_TABLE in s and "staged missing" in s for s in result.skipped)
+
+
+def test_mart_reports_white_paper_tables_that_fail_their_cross_check(
+    fx: SimpleNamespace, mfx: SimpleNamespace
+) -> None:
+    ctx = moj_ctx(fx, mfx)
+    for stage in (Stage.FETCH, Stage.STAGE):
+        PIPELINE.run(stage, ctx)
+    offenses = ctx.tables.read_table(MOJ_OFFENSES_TABLE)
+    for r in offenses:
+        if (r["year"], r["crime_label"]) == (1990, "刑法犯"):
+            r["cleared_cases"] = 1
+    ctx.tables.write_table(MOJ_OFFENSES_TABLE, offenses)
+
+    result = PIPELINE.run(Stage.MART, ctx)
+
+    assert result.written == ()
+    assert any(s.startswith("moj_hakusho: check failed") for s in result.skipped)

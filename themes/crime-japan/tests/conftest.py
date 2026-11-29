@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import openpyxl
 import pytest
 
-from theme_crime_japan import npa
+from theme_crime_japan import moj, npa
 
 Rows = list[list[object]]
 
@@ -164,4 +164,97 @@ def fx() -> SimpleNamespace:
         offense_sheets=offense_sheets,
         foreign_sheet=foreign_sheet,
         xlsx_bytes=xlsx_bytes,
+    )
+
+
+# ---- 法務省 犯罪白書 資料 1-1・1-2（実ファイルの様式、値は合成）--------------------------------
+
+
+NOTE_U14 = "　  ２　昭和30年以前は、14歳未満の少年による触法行為を含む。"
+NOTE_GYOKA = "　　３　昭和40年以前の「刑法犯」は、業務上（重）過失致死傷を含まない。"
+NOTE_KOZEN = (
+    "　　３　「公然わいせつ」は、昭和40年以前については「不同意わいせつ」に、41年及び42年に"
+    "ついては「わいせつ物頒布等」に、それぞれ計上されている。"
+)
+
+
+def moj_base(year: int, k: int) -> int:
+    """刑法犯 の値（k = 0 認知件数, 1 検挙件数, 2 検挙人員）。検挙人員は男女の和にしてある。"""
+    return (10_000 + year, 5_000 + year, 400 + year % 7)[k]
+
+
+def moj_totals_sheet(years: range, label: str, notes: tuple[str, ...]) -> Rows:
+    rows: Rows = [[], [None, "資料１－１　刑法犯 認知件数・発生率・検挙件数・検挙率・検挙人員"]]
+    rows += [[], [None, *[None] * 17, f"（{years[0]}年～{years[-1]}年）"], [None, label]]
+    rows.append([None, *moj.TOTALS_HEADER])
+    for y in years:
+        rec, clr, arr = moj_base(y, 0), moj_base(y, 1), moj_base(y, 2)
+        female = 100 + y % 7
+        rows.append(
+            [None, "昭和◯年", f"{y}年", rec + 50, rec, 1.5, 1.4, clr + 40, clr, 60.1, 50.2]
+            + [arr + 30, arr, arr - female, 500.5, female, 100.5, 20.5, 80_000.5 + y]
+        )
+    rows.append([None, "注  １  警察庁の統計及び総務省統計局の人口資料による。"])
+    rows += [[None, n] for n in notes]
+    return rows
+
+
+def moj_totals_sheets() -> dict[str, Rows]:
+    return {
+        "資料1-1①": moj_totals_sheet(range(1954, 1968), "①　昭和", (NOTE_U14, NOTE_GYOKA)),
+        "資料1-1②": moj_totals_sheet(range(1968, 1997), "②　平成", ()),
+        "資料1-1③ ": moj_totals_sheet(range(1997, 1999), "③　令和", ()),
+    }
+
+
+MOJ_CRIMES = ("殺人", "強盗", "強盗_強盗致死", "窃盗", "不同意性交等", "不同意わいせつ", "放火")
+MOJ_CRIMES += ("略取誘拐・人身売買",)
+
+
+def moj_offense_value(year: int, k: int, crime: str) -> object:
+    if crime == "刑法犯":
+        return moj_base(year, k)
+    if crime == "強盗_強盗致死" and year < 1956:
+        return "…"
+    return 10 * (MOJ_CRIMES.index(crime) + 1) + k + year % 5
+
+
+def moj_offense_sheet(k: int, years: range = range(1954, 1999), *, ref: bool = False) -> Rows:
+    label = ("①　認知件数", "②　検挙件数", "③　検挙人員")[k]
+    head = ("総数（参考値）",) if ref else ("刑法犯", *MOJ_CRIMES)
+    rows: Rows = [[], [None, "資料１－２  刑法犯 認知件数・検挙件数・検挙人員（罪名別）"], []]
+    rows += [[None, f"（{years[0]}年～{years[-1]}年）"], [None, label]]
+    rows.append([None, "年次（和暦）", "年次（西暦）", *head])
+    for y in years:
+        values = [99] if ref else [moj_offense_value(y, k, c) for c in head]
+        rows.append([None, "昭和◯年", f"{y}年", *values])
+    rows.append([None, "注  １  警察庁の統計による。"])
+    rows.append([None, NOTE_U14])
+    if not ref:
+        rows.append([None, NOTE_KOZEN])
+    return rows
+
+
+def moj_offense_sheets() -> dict[str, Rows]:
+    out: dict[str, Rows] = {}
+    for k, n in enumerate("①②③"):
+        out[f"資料1-2{n}"] = moj_offense_sheet(k)
+        out[f"資料1-2{n}（参考値）"] = moj_offense_sheet(k, ref=True)
+    return out
+
+
+@pytest.fixture
+def mfx() -> SimpleNamespace:
+    """Builders for 犯罪白書 資料 1-1・1-2."""
+    return SimpleNamespace(
+        NOTE_U14=NOTE_U14,
+        NOTE_GYOKA=NOTE_GYOKA,
+        NOTE_KOZEN=NOTE_KOZEN,
+        CRIMES=MOJ_CRIMES,
+        base=moj_base,
+        totals_sheet=moj_totals_sheet,
+        totals_sheets=moj_totals_sheets,
+        offense_value=moj_offense_value,
+        offense_sheet=moj_offense_sheet,
+        offense_sheets=moj_offense_sheets,
     )

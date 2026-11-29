@@ -8,7 +8,7 @@ run. Sources are adopted one by one after `/new-source` checks licence and table
 
 from socioscope_core.core.pipeline import Context, Stage, StageResult
 from socioscope_core.ports.fetcher import FetchError
-from theme_crime_japan import npa
+from theme_crime_japan import moj, npa
 
 THEME = "crime-japan"
 PANEL_TABLE = "marts/crime_japan_panel"
@@ -48,6 +48,7 @@ def fetch(ctx: Context) -> StageResult:
     skipped: list[str] = []
     notes: list[str] = []
     written, skipped, notes = _fetch_npa(ctx, written, skipped, notes)
+    written, skipped, notes = _fetch_moj(ctx, written, skipped, notes)
     return StageResult(
         stage=Stage.FETCH, written=tuple(written), skipped=tuple(skipped), notes=tuple(notes)
     )
@@ -57,6 +58,7 @@ def stage(ctx: Context) -> StageResult:
     written: list[str] = []
     skipped: list[str] = []
     written, skipped = _stage_npa(ctx, written, skipped)
+    written, skipped = _stage_moj(ctx, written, skipped)
     return StageResult(stage=Stage.STAGE, written=tuple(written), skipped=tuple(skipped))
 
 
@@ -68,6 +70,7 @@ def mart(ctx: Context) -> StageResult:
     notes: list[str] = []
     rows: list[dict[str, object]] = []
     rows, skipped, notes = _mart_npa(ctx, rows, skipped, notes)
+    rows, skipped, notes = _mart_moj(ctx, rows, skipped, notes)
     if rows:
         ctx.tables.write_table(PANEL_TABLE, build_panel(rows))
         written.append(PANEL_TABLE)
@@ -157,4 +160,82 @@ def _mart_npa(
             inputs[key] = []
             skipped.append(f"{_NPA_TABLES[key]}: staged missing (run stage)")
     new_rows, new_notes = npa.build_panel_rows(inputs["offenses"], inputs["foreign"])
+    return rows + new_rows, skipped, notes + new_notes
+
+
+# ---- moj_hakusho: 法務省 犯罪白書 資料 1-1・1-2（1995 年以前の全国系列）----------------------
+
+MOJ_TOTALS_TABLE = "staged/moj/hakusho_totals"
+MOJ_OFFENSES_TABLE = "staged/moj/hakusho_offenses"
+_MOJ_TABLES = {"totals": MOJ_TOTALS_TABLE, "offenses": MOJ_OFFENSES_TABLE}
+_XLSX_MAGIC = npa.MAGIC["xlsx"]
+
+
+def _fetch_moj(
+    ctx: Context, written: list[str], skipped: list[str], notes: list[str]
+) -> tuple[list[str], list[str], list[str]]:
+    if not ctx.wants(moj.SOURCE):
+        return written, skipped, notes
+    kept: list[str] = []
+    for key in moj.tables():
+        url, name = moj.url(key), moj.raw_name(key)
+        if ctx.raw.get(theme=THEME, source=moj.SOURCE, name=name) is not None:
+            # One edition of a published white paper: one download, not one per run.
+            kept.append(name)
+            continue
+        try:
+            payload = ctx.fetcher.fetch(url)
+        except FetchError as e:
+            skipped.append(f"{name}: {e}")
+            continue
+        if not payload.startswith(_XLSX_MAGIC):
+            skipped.append(f"{name}: non-xlsx payload")
+            continue
+        rec = ctx.raw.put(
+            theme=THEME, source=moj.SOURCE, name=name, url=url, license=moj.LICENSE, payload=payload
+        )
+        written.append(rec.relative_path)
+    if kept:
+        notes.append(f"moj: {len(kept)} already in raw, not fetched again: {', '.join(kept)}")
+    return written, skipped, notes
+
+
+def _stage_moj(ctx: Context, written: list[str], skipped: list[str]) -> tuple[list[str], list[str]]:
+    if not ctx.wants(moj.SOURCE):
+        return written, skipped
+    for key in moj.tables():
+        name = moj.raw_name(key)
+        payload = ctx.raw.get(theme=THEME, source=moj.SOURCE, name=name)
+        if payload is None:
+            skipped.append(f"{name}: raw missing (run fetch)")
+            continue
+        try:
+            sheets = npa.workbook_sheets(payload, "xlsx")
+            rows = moj.parse_totals(sheets) if key == "totals" else moj.parse_offenses(sheets)
+        except ValueError as e:
+            skipped.append(f"{name}: layout not recognised ({e})")
+            continue
+        ctx.tables.write_table(_MOJ_TABLES[key], rows)
+        written.append(_MOJ_TABLES[key])
+    return written, skipped
+
+
+def _mart_moj(
+    ctx: Context, rows: list[dict[str, object]], skipped: list[str], notes: list[str]
+) -> tuple[list[dict[str, object]], list[str], list[str]]:
+    if not ctx.wants(moj.SOURCE):
+        return rows, skipped, notes
+    tables = set(ctx.tables.list_tables())
+    missing = [t for t in _MOJ_TABLES.values() if t not in tables]
+    if missing:
+        # The two tables are checked against each other, so neither is used alone.
+        skipped += [f"{t}: staged missing (run stage)" for t in missing]
+        return rows, skipped, notes
+    try:
+        new_rows, new_notes = moj.build_panel_rows(
+            ctx.tables.read_table(MOJ_TOTALS_TABLE), ctx.tables.read_table(MOJ_OFFENSES_TABLE)
+        )
+    except ValueError as e:
+        skipped.append(f"{moj.SOURCE}: check failed, no rows added ({e})")
+        return rows, skipped, notes
     return rows + new_rows, skipped, notes + new_notes
