@@ -23,11 +23,19 @@ src/theme_crime_japan/
   sotai.py      警察庁「組織犯罪の情勢」令和 7 年版 図表 3-10（来日外国人の在留資格別検挙人員、CSV・cp932）の純粋変換。
                 `parse(payload)`（検算つき。「－」は NULL）、`looks_like_table`（raw に入れる前の判定）、
                 `check_against_foreign`（犯罪統計書の来日外国人の検挙人員と照合）。source 名は `npa_sotai`
+  standardize.py 間接標準化（H4）の純粋関数。`CELLS`（7 年齢階級 × 男女）、`aggregate_arrests`（表 45 の 9 階級 → 7）、
+                `aggregate_population`（各歳 0〜100）、`aggregate_residents`（各歳・5 歳階級。14 歳 = 10–14 歳 × `share14`、
+                年齢不詳・性別その他は数えずに人数を返す。切れ目・重なり・階級またぎで止まる）、`base_rates` / `expected` /
+                `sir` / `crude_ratio`、判定 `judge_a` / `judge_b` / `level_label`、基準率の偏りの算術 `expected_japanese` /
+                `proportional_allocation` / `extreme_allocations`（期待値の最大・最小を与える配分）
   <source>.py   （予定）警察白書 図表 / estat.py 犯罪統計 CSV /
-                survey.py 治安に関する世論調査・アンケート / standardize.py 間接標準化の純粋関数
+                survey.py 治安に関する世論調査・アンケート
   analysis/     report 用スクリプト（決定的、1 report 1 ファイル）: a20261129_r1_trend.py（H1・H2 の判定、
                 頑健性、1946–2025 の長期推移、図 3 枚。純粋関数は tests/test_analysis_r1.py）、
                 a20261129_r2_foreign.py（H3 の判定、併記 1・2、探索的な件数版・特別法犯、図 3 枚。R1 の比・図の関数を import。純粋関数は tests/test_analysis_r2.py）
+                a20261129_r3_standardized.py（H4 の判定: 未調整の比と間接標準化、主仕様・上限値、2016–2025 の各年、14 歳の感度、
+                基準率の偏りの幅、探索的な分解・時点の感度、図 2 枚。mart と staged 4 表を読み、照合で止まる。
+                計算は standardize.py、テストは tests/test_standardize.py）
 queries/        DuckDB 用 SQL（? バインド）
 reports/        <yyyy-mm-dd>-<slug>.md ＋ figures/
 tests/          conftest.py（実ファイルの様式を縮約したシートをテスト内で組み立てる。値は合成）＋ Fake による状態テスト
