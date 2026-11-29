@@ -70,6 +70,7 @@ src/theme_crime_japan/
                 a20261129_r2b_short_stay.py（H3 の併記 3 の部分的な計算、2012–2021、探索的・判定語なし: 短期滞在者の年平均人数 V（出国者の滞在期間の階級 × 滞在日数の下限・中点・上限、年の日数で頭打ち、不詳は入れない）を在留外国人数に足した分母で、外国人計・来日のみの率と 2012 年起点の比、3 月以内までの版、R2 の損益分岐の検算、図 3 枚。mart と staged/estat/nyukan_short_stay を読み、check_years・V = 0 が R2 と一致・比の分解の恒等式で止まる。R2 の関数を import。テストは tests/test_analysis_r2b.py）
 queries/        DuckDB 用 SQL（? バインド）
 reports/        <yyyy-mm-dd>-<slug>.md ＋ figures/
+                2026-11-29-summary.md: R1〜R5・R2b・R3b の総括（既存の report・stdout の数値の引用だけで、新しい計算と analysis スクリプトは無い）
 tests/          conftest.py（実ファイルの様式を縮約したシートをテスト内で組み立てる。値は合成）＋ Fake による状態テスト
 ```
 
