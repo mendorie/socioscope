@@ -8,7 +8,7 @@ run. Sources are adopted one by one after `/new-source` checks licence and table
 
 from socioscope_core.core.pipeline import Context, Stage, StageResult
 from socioscope_core.ports.fetcher import FetchError
-from theme_crime_japan import jinsui, moj, npa, zairyu
+from theme_crime_japan import jinsui, moj, npa, sotai, zairyu
 
 THEME = "crime-japan"
 PANEL_TABLE = "marts/crime_japan_panel"
@@ -48,6 +48,7 @@ def fetch(ctx: Context) -> StageResult:
     skipped: list[str] = []
     notes: list[str] = []
     written, skipped, notes = _fetch_npa(ctx, written, skipped, notes)
+    written, skipped, notes = _fetch_sotai(ctx, written, skipped, notes)
     written, skipped, notes = _fetch_moj(ctx, written, skipped, notes)
     written, skipped, notes = _fetch_jinsui(ctx, written, skipped, notes)
     written, skipped, notes = _fetch_zairyu(ctx, written, skipped, notes)
@@ -60,6 +61,7 @@ def stage(ctx: Context) -> StageResult:
     written: list[str] = []
     skipped: list[str] = []
     written, skipped = _stage_npa(ctx, written, skipped)
+    written, skipped = _stage_sotai(ctx, written, skipped)
     written, skipped = _stage_moj(ctx, written, skipped)
     written, skipped = _stage_jinsui(ctx, written, skipped)
     written, skipped = _stage_zairyu(ctx, written, skipped)
@@ -85,11 +87,14 @@ def mart(ctx: Context) -> StageResult:
     )
 
 
-# ---- npa_hanzai_tokei: 警察庁 犯罪統計書（表 3、年次別 外国人）------------------------------
+# ---- npa_hanzai_tokei: 警察庁 犯罪統計書（表 3、年次別 外国人、表 45 年齢・性別）--------------
 
 OFFENSES_TABLE = "staged/npa/hanzai_tokei_offenses"
 FOREIGN_TABLE = "staged/npa/hanzai_tokei_foreign"
+# 表 45（年齢階級 × 性別の検挙人員）。年齢の次元は panel に無いので staged だけ（mart は読まない）。
+NPA_AGE_TABLE = "staged/npa/hanzai_tokei_age"
 _NPA_TABLES = {"offenses": OFFENSES_TABLE, "foreign": FOREIGN_TABLE}
+_NPA_PARSERS = {"offenses": npa.parse_offenses, "foreign": npa.parse_foreign, "age": npa.parse_age}
 
 
 def _fetch_npa(
@@ -131,7 +136,7 @@ def _fetch_npa(
 def _stage_npa(ctx: Context, written: list[str], skipped: list[str]) -> tuple[list[str], list[str]]:
     if not ctx.wants(npa.SOURCE):
         return written, skipped
-    staged: dict[str, list[dict[str, object]]] = {key: [] for key in _NPA_TABLES}
+    staged: dict[str, list[dict[str, object]]] = {key: [] for key in _NPA_PARSERS}
     for edition in sorted(npa.EDITIONS, key=lambda e: npa.EDITIONS[e].year, reverse=True):
         for key in npa.keys(edition):
             name = npa.raw_name(edition, key)
@@ -141,14 +146,22 @@ def _stage_npa(ctx: Context, written: list[str], skipped: list[str]) -> tuple[li
                 continue
             try:
                 sheets = npa.workbook_sheets(payload, npa.EDITIONS[edition].ext)
-                parse = npa.parse_offenses if key == "offenses" else npa.parse_foreign
-                staged[key] += parse(sheets, edition)
+                staged[key] += _NPA_PARSERS[key](sheets, edition)
             except ValueError as e:
                 skipped.append(f"{name}: layout not recognised ({e})")
     for key in _NPA_TABLES:
         if staged[key]:
             ctx.tables.write_table(_NPA_TABLES[key], staged[key])
             written.append(_NPA_TABLES[key])
+    if staged["age"]:
+        # 表 45 は表 3 の検挙人員を年齢で分けた表: 刑法犯総数が合わなければ書かない。
+        try:
+            npa.check_age_against_offenses(staged["age"], staged["offenses"])
+        except ValueError as e:
+            skipped.append(f"{NPA_AGE_TABLE}: check failed, not written ({e})")
+        else:
+            ctx.tables.write_table(NPA_AGE_TABLE, staged["age"])
+            written.append(NPA_AGE_TABLE)
     return written, skipped
 
 
@@ -167,6 +180,74 @@ def _mart_npa(
             skipped.append(f"{_NPA_TABLES[key]}: staged missing (run stage)")
     new_rows, new_notes = npa.build_panel_rows(inputs["offenses"], inputs["foreign"])
     return rows + new_rows, skipped, notes + new_notes
+
+
+# ---- npa_sotai: 警察庁 組織犯罪の情勢 図表 3-10（来日外国人の在留資格別検挙人員）-------------
+
+# staged だけ（H4 の主仕様の分子。在留資格・滞在区分の次元は panel に無いので mart は読まない）。
+SOTAI_TABLE = "staged/npa/sotai_status"
+
+
+def _fetch_sotai(
+    ctx: Context, written: list[str], skipped: list[str], notes: list[str]
+) -> tuple[list[str], list[str], list[str]]:
+    if not ctx.wants(sotai.SOURCE):
+        return written, skipped, notes
+    name = sotai.RAW_NAME
+    if ctx.raw.get(theme=THEME, source=sotai.SOURCE, name=name) is not None:
+        # One table of a published yearly report: one download, not one per run.
+        notes.append(f"sotai: {name} already in raw, not fetched again")
+        return written, skipped, notes
+    try:
+        payload = ctx.fetcher.fetch(sotai.URL)
+    except FetchError as e:
+        skipped.append(f"{name}: {e}")
+        return written, skipped, notes
+    if not sotai.looks_like_table(payload):
+        # CSV has no magic number: an error page served with HTTP 200 is told by the title.
+        skipped.append(f"{name}: not the table (payload does not start with the cp932 title)")
+        return written, skipped, notes
+    rec = ctx.raw.put(
+        theme=THEME,
+        source=sotai.SOURCE,
+        name=name,
+        url=sotai.URL,
+        license=sotai.LICENSE,
+        payload=payload,
+    )
+    written.append(rec.relative_path)
+    return written, skipped, notes
+
+
+def _stage_sotai(
+    ctx: Context, written: list[str], skipped: list[str]
+) -> tuple[list[str], list[str]]:
+    if not ctx.wants(sotai.SOURCE):
+        return written, skipped
+    payload = ctx.raw.get(theme=THEME, source=sotai.SOURCE, name=sotai.RAW_NAME)
+    if payload is None:
+        skipped.append(f"{sotai.RAW_NAME}: raw missing (run fetch)")
+        return written, skipped
+    try:
+        rows = sotai.parse(payload)
+    except ValueError as e:
+        skipped.append(f"{sotai.RAW_NAME}: layout not recognised ({e})")
+        return written, skipped
+    # 別の公表物（犯罪統計書の年次別 外国人）と来日外国人の検挙人員が合うときだけ書く。
+    if FOREIGN_TABLE not in ctx.tables.list_tables():
+        skipped.append(
+            f"{SOTAI_TABLE}: cannot be checked, not written "
+            f"({FOREIGN_TABLE} missing: run stage for {npa.SOURCE} first)"
+        )
+        return written, skipped
+    try:
+        sotai.check_against_foreign(rows, ctx.tables.read_table(FOREIGN_TABLE))
+    except ValueError as e:
+        skipped.append(f"{SOTAI_TABLE}: check failed, not written ({e})")
+        return written, skipped
+    ctx.tables.write_table(SOTAI_TABLE, rows)
+    written.append(SOTAI_TABLE)
+    return written, skipped
 
 
 # ---- moj_hakusho: 法務省 犯罪白書 資料 1-1・1-2（1995 年以前の全国系列）----------------------
@@ -250,6 +331,13 @@ def _mart_moj(
 # ---- estat_jinsui: e-Stat 人口推計（総人口・日本人人口、各年 10 月 1 日現在）-----------------
 
 JINSUI_TABLE = "staged/estat/jinsui_national"
+# 年齢（各歳）× 男女別の総人口、2016–2025 年。staged だけ（mart は読まない）。
+JINSUI_AGE_TABLE = "staged/estat/jinsui_age"
+
+
+def _jinsui_keys() -> tuple[str, ...]:
+    """Every file of the source once (the 2025 file serves both tables)."""
+    return tuple(dict.fromkeys((*jinsui.tables(), *jinsui.age_tables())))
 
 
 def _fetch_jinsui(
@@ -258,7 +346,7 @@ def _fetch_jinsui(
     if not ctx.wants(jinsui.SOURCE):
         return written, skipped, notes
     kept: list[str] = []
-    for key in jinsui.tables():
+    for key in _jinsui_keys():
         url, name = jinsui.url(key), jinsui.raw_name(key)
         if ctx.raw.get(theme=THEME, source=jinsui.SOURCE, name=name) is not None:
             # Each file is a fixed table (statInfId): one download, not one per run.
@@ -309,6 +397,41 @@ def _stage_jinsui(
     if complete:
         ctx.tables.write_table(JINSUI_TABLE, rows)
         written.append(JINSUI_TABLE)
+    return _stage_jinsui_age(ctx, rows if complete else [], written, skipped)
+
+
+def _stage_jinsui_age(
+    ctx: Context, national: list[dict[str, object]], written: list[str], skipped: list[str]
+) -> tuple[list[str], list[str]]:
+    """年齢別の総人口。全年が読め、総数が総人口の系列（*national*）と一致したときだけ書く。"""
+    rows: list[dict[str, object]] = []
+    totals: dict[tuple[int, str], int] = {}
+    complete = True
+    for key in jinsui.age_tables():
+        name = jinsui.raw_name(key)
+        payload = ctx.raw.get(theme=THEME, source=jinsui.SOURCE, name=name)
+        if payload is None:
+            if f"{name}: raw missing (run fetch)" not in skipped:  # shared with the national table
+                skipped.append(f"{name}: raw missing (run fetch)")
+            complete = False
+            continue
+        try:
+            new_rows, new_totals = jinsui.parse_age(key, npa.workbook_sheets(payload, "xlsx"))
+        except ValueError as e:
+            skipped.append(f"{name}: layout not recognised ({e})")
+            complete = False
+            continue
+        rows += new_rows
+        totals |= new_totals
+    if not complete:
+        return written, skipped
+    try:
+        jinsui.check_age_totals(totals, national)
+    except ValueError as e:
+        skipped.append(f"{JINSUI_AGE_TABLE}: check failed, not written ({e})")
+        return written, skipped
+    ctx.tables.write_table(JINSUI_AGE_TABLE, rows)
+    written.append(JINSUI_AGE_TABLE)
     return written, skipped
 
 
@@ -331,6 +454,8 @@ def _mart_jinsui(
 # ---- estat_zairyu: e-Stat 在留外国人統計 第 1 表（各年末の在留外国人数）-----------------------
 
 ZAIRYU_TABLE = "staged/estat/zairyu_national"
+# 年齢 × 男女別の在留外国人（総数の行）、2016–2025 年末。staged だけ（mart は読まない）。
+ZAIRYU_AGE_TABLE = "staged/estat/zairyu_age"
 
 
 def _fetch_zairyu(
@@ -339,8 +464,9 @@ def _fetch_zairyu(
     if not ctx.wants(zairyu.SOURCE):
         return written, skipped, notes
     kept: list[str] = []
-    for year in zairyu.years():
-        url, name = zairyu.url(year), zairyu.raw_name(year)
+    files = [(zairyu.url(y), zairyu.raw_name(y)) for y in zairyu.years()]
+    files += [(zairyu.age_url(y), zairyu.age_raw_name(y)) for y in zairyu.age_years()]
+    for url, name in files:
         if ctx.raw.get(theme=THEME, source=zairyu.SOURCE, name=name) is not None:
             # A year-end table is published once: one download, not one per run.
             kept.append(name)
@@ -386,6 +512,32 @@ def _stage_zairyu(
     if rows:
         ctx.tables.write_table(ZAIRYU_TABLE, rows)
         written.append(ZAIRYU_TABLE)
+    # 年齢別: 年ごとに、その年末の第 1 表の総数と一致した年だけを書く。
+    national = {int(str(r["year"])): r for r in rows}
+    age_rows: list[dict[str, object]] = []
+    for year in zairyu.age_years():
+        name = zairyu.age_raw_name(year)
+        payload = ctx.raw.get(theme=THEME, source=zairyu.SOURCE, name=name)
+        if payload is None:
+            skipped.append(f"{name}: raw missing (run fetch)")
+            continue
+        try:
+            new_rows = zairyu.parse_age(year, npa.workbook_sheets(payload, "xlsx"))
+        except ValueError as e:
+            skipped.append(f"{name}: layout not recognised ({e})")
+            continue
+        try:
+            if year not in national:
+                msg = f"no 第 1 表 total for {year} to compare with"
+                raise ValueError(msg)
+            zairyu.check_age_total(new_rows, national[year])
+        except ValueError as e:
+            skipped.append(f"{name}: check failed, year not written ({e})")
+            continue
+        age_rows += new_rows
+    if age_rows:
+        ctx.tables.write_table(ZAIRYU_AGE_TABLE, age_rows)
+        written.append(ZAIRYU_AGE_TABLE)
     return written, skipped
 
 

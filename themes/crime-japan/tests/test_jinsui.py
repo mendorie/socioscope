@@ -162,3 +162,191 @@ def test_panel_rows_stop_when_a_year_is_missing(jfx: SimpleNamespace) -> None:
 
     with pytest.raises(ValueError, match="not consecutive"):
         jinsui.build_panel_rows(staged)
+
+
+# ---- 年齢（各歳）× 男女別 総人口（2016–2025 年）----------------------------------------------
+
+
+def age_pick(rows: list[dict[str, object]], year: int, age: int, sex: str) -> object:
+    hit = [r for r in rows if (r["year"], r["age"], r["sex"]) == (year, age, sex)]
+    assert len(hit) == 1, hit
+    return hit[0]["population_thousand"]
+
+
+def test_age_files_and_urls() -> None:
+    assert jinsui.age_tables() == (
+        *("t4_2000_2020", "age_2021", "age_2022", "age_2023", "age_2024", "t1_2025"),
+    )
+    base = "https://www.e-stat.go.jp/stat-search/file-download?statInfId="
+    assert jinsui.url("t4_2000_2020") == base + "000013168604&fileKind=4"
+    assert jinsui.url("age_2021") == base + "000032191042&fileKind=0"
+    assert jinsui.url("age_2022") == base + "000040045487&fileKind=0"
+    assert jinsui.url("age_2023") == base + "000040166025&fileKind=0"
+    assert jinsui.url("age_2024") == base + "000040268910&fileKind=0"
+    assert jinsui.raw_name("age_2024") == "age_2024.xlsx"
+    # 2025 年は総人口の系列と同じファイル（raw も同じ）
+    assert jinsui.url("t1_2025") == base + "000040526742&fileKind=4"
+    assert jinsui.tables() == ("t1_1920_2000", "t1_2000_2020", "t5_2020_2024", "t1_2025")
+
+
+def test_long_age_table_gives_2016_to_2020_by_single_year_and_sex(jfx: SimpleNamespace) -> None:
+    rows, totals = jinsui.parse_age("t4_2000_2020", jfx.age_books()["t4_2000_2020"])
+
+    assert (
+        tuple(rows[0])
+        == jinsui.AGE_COLUMNS
+        == (*("iso3", "year", "age", "sex", "population_thousand", "file", "source"),)
+    )
+    assert {r["year"] for r in rows} == set(range(2016, 2021))  # 2015 年は読まない
+    assert len(rows) == 5 * 101 * 2
+    assert [r["age"] for r in rows[:202:2]] == list(range(101))
+    assert {r["sex"] for r in rows} == {"male", "female"}
+    assert age_pick(rows, 2018, 0, "male") == jfx.age_pop(2018, 0, "male")
+    assert age_pick(rows, 2020, 100, "female") == jfx.age_pop(2020, 100, "female")  # 100 歳以上
+    assert {(r["iso3"], r["file"], r["source"]) for r in rows} == {
+        ("JPN", "t4_2000_2020", "estat_jinsui")
+    }
+    assert totals[(2016, "both")] == jfx.pop(2016)
+    assert totals[(2020, "female")] == jfx.pop(2020, "total", "female")
+    assert set(totals) == {(y, s) for y in range(2016, 2021) for s in ("both", "male", "female")}
+
+
+@pytest.mark.parametrize("year", [2021, 2024])
+def test_annual_db_table_gives_its_year(jfx: SimpleNamespace, year: int) -> None:
+    rows, totals = jinsui.parse_age(f"age_{year}", jfx.age_books()[f"age_{year}"])
+
+    assert len(rows) == 101 * 2 and {r["year"] for r in rows} == {year}
+    assert age_pick(rows, year, 17, "female") == jfx.age_pop(year, 17, "female")
+    assert age_pick(rows, year, 100, "male") == jfx.age_pop(year, 100, "male")
+    assert totals == {
+        (year, sex): jfx.pop(year, "total", sex) for sex in ("both", "male", "female")
+    }
+
+
+def test_2025_table_gives_every_age_across_the_page_break(jfx: SimpleNamespace) -> None:
+    rows, totals = jinsui.parse_age("t1_2025", jfx.age_books()["t1_2025"])
+
+    assert [r["age"] for r in rows if r["sex"] == "male"] == list(range(101))
+    assert age_pick(rows, 2025, 49, "male") == jfx.age_pop(2025, 49, "male")
+    assert age_pick(rows, 2025, 50, "female") == jfx.age_pop(2025, 50, "female")
+    assert totals[(2025, "both")] == jfx.pop(2025)
+    assert {r["file"] for r in rows} == {"t1_2025"}
+
+
+def test_age_parse_is_not_defined_for_the_other_files(jfx: SimpleNamespace) -> None:
+    with pytest.raises(ValueError, match="t5_2020_2024"):
+        jinsui.parse_age("t5_2020_2024", jfx.books()["t5_2020_2024"])
+
+
+def test_ages_may_differ_from_the_total_by_rounding_only(jfx: SimpleNamespace) -> None:
+    # 各歳は千人単位に丸めてあるので、和は総数とわずかにずれる（実ファイルで最大 8）
+    sheets = jfx.age_books()["age_2022"]
+    sheets["第１表"][20][10] += jinsui.AGE_SUM_TOLERANCE  # 男女計
+    sheets["第１表"][20][11] += jinsui.AGE_SUM_TOLERANCE  # 男
+    rows, _ = jinsui.parse_age("age_2022", sheets)
+    assert len(rows) == 202
+
+    sheets["第１表"][20][10] += 1
+    sheets["第１表"][20][11] += 1
+    with pytest.raises(ValueError, match="年齢の和"):
+        jinsui.parse_age("age_2022", sheets)
+
+
+def test_an_age_whose_sexes_do_not_add_up_is_rejected(jfx: SimpleNamespace) -> None:
+    sheets = jfx.age_books()["t4_2000_2020"]
+    sheets[jfx.T4_SHEET][30][5] += 2  # 2016 年 男女計、17 歳
+
+    with pytest.raises(ValueError, match="男 \\+ 女"):
+        jinsui.parse_age("t4_2000_2020", sheets)
+
+
+@pytest.mark.parametrize("key", ["t4_2000_2020", "age_2023", "t1_2025"])
+def test_a_missing_age_is_rejected(jfx: SimpleNamespace, key: str) -> None:
+    sheets = jfx.age_books()[key]
+    name = jfx.T4_SHEET if key == "t4_2000_2020" else "第１表"
+    sheets[name] = [
+        r for r in sheets[name] if not {str(c).replace(" ", "") for c in r[:10]} & {"30", "30歳"}
+    ]
+
+    with pytest.raises(ValueError, match="age"):
+        jinsui.parse_age(key, sheets)
+
+
+def test_a_top_age_class_other_than_100_and_over_is_rejected(jfx: SimpleNamespace) -> None:
+    sheets = jfx.age_books()["age_2021"]
+    sheets["第１表"][-2][9] = "100歳"
+
+    with pytest.raises(ValueError, match="100 歳以上"):
+        jinsui.parse_age("age_2021", sheets)
+
+
+def test_an_unknown_age_label_is_rejected(jfx: SimpleNamespace) -> None:
+    sheets = jfx.age_books()["age_2021"]
+    sheets["第１表"][15][9] = "5～9歳"
+
+    with pytest.raises(ValueError, match="label"):
+        jinsui.parse_age("age_2021", sheets)
+
+
+def test_a_db_table_of_another_year_or_title_is_rejected(jfx: SimpleNamespace) -> None:
+    with pytest.raises(ValueError, match="2021"):
+        jinsui.parse_age("age_2021", jfx.age_books()["age_2022"])
+
+    sheets = jfx.age_books()["age_2021"]
+    sheets["第１表"][5][8] = "年齢（５歳階級）、男女別人口"
+    with pytest.raises(ValueError, match="title"):
+        jinsui.parse_age("age_2021", sheets)
+
+    sheets = jfx.age_books()["age_2021"]
+    sheets["第１表"][8][11] = "人"
+    with pytest.raises(ValueError, match="header"):
+        jinsui.parse_age("age_2021", sheets)
+
+
+def test_a_long_age_table_without_its_sheet_or_years_is_rejected(jfx: SimpleNamespace) -> None:
+    sheets = jfx.age_books()["t4_2000_2020"]
+    del sheets[jfx.T4_SHEET]
+    with pytest.raises(ValueError, match="sheet"):
+        jinsui.parse_age("t4_2000_2020", sheets)
+
+    with pytest.raises(ValueError, match="2020"):
+        jinsui.parse_age("t4_2000_2020", {jfx.T4_SHEET: jfx.t4_sheet(range(2015, 2020))})
+
+
+def test_a_missing_figure_in_an_age_cell_is_rejected(jfx: SimpleNamespace) -> None:
+    sheets = jfx.age_books()["t1_2025"]
+    sheets["第１表"][25][10] = "x"
+
+    with pytest.raises(ValueError, match="non-integer"):
+        jinsui.parse_age("t1_2025", sheets)
+
+
+def age_totals(jfx: SimpleNamespace) -> dict[tuple[int, str], int]:
+    out: dict[tuple[int, str], int] = {}
+    for key, sheets in jfx.age_books().items():
+        out |= jinsui.parse_age(key, sheets)[1]
+    return out
+
+
+def test_age_totals_match_the_national_series(jfx: SimpleNamespace) -> None:
+    jinsui.check_age_totals(age_totals(jfx), parse_all(jfx))  # no error
+
+
+def test_age_totals_that_differ_from_the_national_series_are_rejected(
+    jfx: SimpleNamespace,
+) -> None:
+    totals = age_totals(jfx)
+    totals[(2019, "male")] += 1
+
+    with pytest.raises(ValueError, match="2019"):
+        jinsui.check_age_totals(totals, parse_all(jfx))
+
+
+def test_age_totals_need_every_year_from_2016_to_2025(jfx: SimpleNamespace) -> None:
+    totals = {k: v for k, v in age_totals(jfx).items() if k[0] != 2022}
+    with pytest.raises(ValueError, match="2022"):
+        jinsui.check_age_totals(totals, parse_all(jfx))
+
+    national = [r for r in parse_all(jfx) if r["year"] != 2023]
+    with pytest.raises(ValueError, match="2023"):
+        jinsui.check_age_totals(age_totals(jfx), national)

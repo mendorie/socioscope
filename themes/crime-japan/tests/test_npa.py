@@ -553,3 +553,176 @@ def test_build_panel_rows_is_deterministic_under_input_order(fx: SimpleNamespace
     b, _ = npa.build_panel_rows(offenses[::-1], foreign[::-1])
 
     assert a == b
+
+
+# ---- 表 45 年次別 犯行時の年齢・性別 検挙人員 ------------------------------------------------
+
+
+def age_pick(rows: list[dict[str, object]], crime: str, year: int, age: str, sex: str) -> object:
+    hit = [
+        r
+        for r in rows
+        if (r["crime_label"], r["year"], r["age_class"], r["sex"]) == (crime, year, age, sex)
+    ]
+    assert len(hit) == 1, hit
+    return hit[0]["arrested_persons"]
+
+
+def test_age_table_is_taken_from_the_reiwa_7_edition_only() -> None:
+    assert {e for e in npa.EDITIONS if "age" in npa.keys(e)} == {"R07"}
+    assert npa.keys("R07") == ("offenses", "foreign", "age")
+    assert npa.url("R07", "age") == "https://www.npa.go.jp/toukei/soubunkan/R07/excel/R07_045.xlsx"
+    assert npa.raw_name("R07", "age") == "R07_045.xlsx"
+    with pytest.raises(ValueError, match="H30"):
+        npa.table_no("H30", "age")
+
+
+def test_age_table_gives_one_row_per_year_offence_age_class_and_sex(fx: SimpleNamespace) -> None:
+    rows = npa.parse_age(fx.age_sheets(), "R07")
+
+    assert (
+        tuple(rows[0])
+        == npa.AGE_COLUMNS
+        == (
+            "iso3",
+            "year",
+            "crime_label",
+            "age_class",
+            "sex",
+            "arrested_persons",
+            "edition",
+            "table_no",
+            "source",
+        )
+    )
+    assert len(rows) == 3 * 2 * 9 * 2  # 罪種 × 年 × 年齢階級 × 性別
+    assert [r["age_class"] for r in rows[:18:2]] == list(npa.AGE_CLASSES)
+    assert (
+        *("14-15", "16-17", "18-19", "20-24", "25-29", "30-39", "40-49", "50-59", "60+"),
+    ) == npa.AGE_CLASSES
+    assert {r["crime_label"] for r in rows} == {"刑法犯総数", "殺人", "窃盗"}
+    assert {(r["iso3"], r["edition"], r["table_no"], r["source"]) for r in rows} == {
+        ("JPN", "R07", 45, "npa_hanzai_tokei")
+    }
+
+
+def test_age_table_splits_each_class_into_male_and_female(fx: SimpleNamespace) -> None:
+    rows = npa.parse_age(fx.age_sheets(), "R07")
+    total, female = fx.age_persons("窃盗", 2025)
+
+    # male = 計 − うち女
+    assert age_pick(rows, "窃盗", 2025, "14-15", "female") == female[0]
+    assert age_pick(rows, "窃盗", 2025, "14-15", "male") == total[0] - female[0]
+    assert age_pick(rows, "窃盗", 2025, "60+", "male") == total[8] - female[8]
+    assert (
+        age_pick(rows, "刑法犯総数", 2024, "20-24", "female")
+        == (fx.age_persons("刑法犯総数", 2024)[1][3])
+    )
+    by_year = sum(
+        int(str(r["arrested_persons"]))
+        for r in rows
+        if (r["crime_label"], r["year"]) == ("刑法犯総数", 2025)
+    )
+    assert by_year == fx.metrics(700, 2025)[2]
+
+
+@pytest.mark.parametrize(
+    ("col", "match"),
+    [(7, "20 歳未満"), (8, "20 歳未満"), (17, "20 歳以上"), (3, "総数"), (4, "総数")],
+)
+def test_age_table_whose_classes_do_not_add_up_is_rejected(
+    fx: SimpleNamespace, col: int, match: str
+) -> None:
+    sheets = fx.age_sheets()
+    sheets["045-2"][7][col] += 1
+
+    with pytest.raises(ValueError, match=match):
+        npa.parse_age(sheets, "R07")
+
+
+def test_age_table_with_more_women_than_persons_is_rejected(fx: SimpleNamespace) -> None:
+    sheets = fx.age_sheets()
+    row = sheets["045-1"][6]
+    row[4], row[6], row[8] = row[4] + row[7], row[6] + row[7], row[8] + row[7]
+
+    with pytest.raises(ValueError, match="うち女"):
+        npa.parse_age(sheets, "R07")
+
+
+def test_age_table_with_a_changed_age_class_is_rejected(fx: SimpleNamespace) -> None:
+    sheets = fx.age_sheets()
+    sheets["045-1"][3][15] = "２０歳～２９歳"
+
+    with pytest.raises(ValueError, match="header"):
+        npa.parse_age(sheets, "R07")
+
+
+def test_age_table_with_another_title_is_rejected(fx: SimpleNamespace) -> None:
+    sheets = fx.age_sheets()
+    sheets["045-2"][0][4] = "46　年次別犯行時の"
+
+    with pytest.raises(ValueError, match="title"):
+        npa.parse_age(sheets, "R07")
+
+
+def test_age_table_with_a_gap_in_the_years_is_rejected(fx: SimpleNamespace) -> None:
+    sheets = {"045-1": fx.age_sheet("045-1", (2023, 2024, 2025))}
+    del sheets["045-1"][7]
+
+    with pytest.raises(ValueError, match="consecutive"):
+        npa.parse_age(sheets, "R07")
+
+
+def test_age_table_with_an_unknown_row_or_cell_is_rejected(fx: SimpleNamespace) -> None:
+    sheets = fx.age_sheets()
+    sheets["045-1"][6][9] = "-"
+    with pytest.raises(ValueError, match="non-integer"):
+        npa.parse_age(sheets, "R07")
+
+    sheets = fx.age_sheets()
+    sheets["045-1"][7][2] = "令和7年"
+    with pytest.raises(ValueError, match="row"):
+        npa.parse_age(sheets, "R07")
+
+
+def test_age_table_with_an_offence_printed_twice_is_rejected(fx: SimpleNamespace) -> None:
+    sheets = fx.age_sheets()
+    sheets["045-2"] = fx.age_sheet("045-1")
+    sheets["045-2"][0][16] = "年齢・性別検挙人員(つづき)"
+
+    with pytest.raises(ValueError, match="twice"):
+        npa.parse_age(sheets, "R07")
+
+
+def test_age_totals_match_the_arrested_persons_of_table_3(fx: SimpleNamespace) -> None:
+    age = npa.parse_age(fx.age_sheets(), "R07")
+    offenses = npa.parse_offenses(fx.offense_sheets(), "R07")
+
+    npa.check_age_against_offenses(age, offenses)  # no error
+
+
+def test_age_totals_are_compared_with_the_latest_edition_of_table_3(fx: SimpleNamespace) -> None:
+    age = npa.parse_age(fx.age_sheets(), "R07")
+    offenses = npa.parse_offenses(fx.offense_sheets(), "R07")
+    old = npa.parse_offenses(fx.offense_sheets((2023, 2024), scale=2), "R06")
+
+    npa.check_age_against_offenses(age, old + offenses)  # 2024 年は R07 の値と比べる
+
+
+def test_age_totals_that_differ_from_table_3_are_rejected(fx: SimpleNamespace) -> None:
+    age = npa.parse_age(fx.age_sheets(), "R07")
+    offenses = npa.parse_offenses(fx.offense_sheets(), "R07")
+    for r in offenses:
+        if (r["crime_code"], r["unit"], r["year"]) == ("刑法犯総数", "national", 2024):
+            r["arrested_persons"] = 1
+
+    with pytest.raises(ValueError, match="2024"):
+        npa.check_age_against_offenses(age, offenses)
+
+
+def test_age_totals_without_table_3_for_a_year_are_rejected(fx: SimpleNamespace) -> None:
+    age = npa.parse_age(fx.age_sheets(), "R07")
+    offenses = [r for r in npa.parse_offenses(fx.offense_sheets(), "R07") if r["year"] != 2024]
+
+    with pytest.raises(ValueError, match="2024"):
+        npa.check_age_against_offenses(age, offenses)

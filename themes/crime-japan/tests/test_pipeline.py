@@ -4,16 +4,20 @@ import pytest
 
 from socioscope_core.core.pipeline import Context, Stage
 from socioscope_core.testing.fakes import FakeFetcher, InMemoryRawStore, InMemoryTableStore
-from theme_crime_japan import jinsui, moj, npa, zairyu
+from theme_crime_japan import jinsui, moj, npa, sotai, zairyu
 from theme_crime_japan.pipeline import (
     FOREIGN_TABLE,
+    JINSUI_AGE_TABLE,
     JINSUI_TABLE,
     MOJ_OFFENSES_TABLE,
     MOJ_TOTALS_TABLE,
+    NPA_AGE_TABLE,
     OFFENSES_TABLE,
     PANEL_COLUMNS,
     PANEL_TABLE,
+    SOTAI_TABLE,
     THEME,
+    ZAIRYU_AGE_TABLE,
     ZAIRYU_TABLE,
     build_panel,
 )
@@ -63,11 +67,18 @@ def npa_ctx(fx: SimpleNamespace, **extra: bytes) -> Context:
 
 
 def others() -> list[str]:
-    """Raw names of every file the fake fetcher does not serve (all but 警察庁 R07)."""
+    """Raw names of every file the fake fetcher does not serve (all but 警察庁 R07 表 3・129)."""
     names = [npa.raw_name(e, k) for e in npa.EDITIONS if e != "R07" for k in npa.keys(e)]
+    names += [npa.raw_name("R07", "age"), sotai.RAW_NAME]
     names += [moj.raw_name(k) for k in moj.tables()]
-    names += [jinsui.raw_name(k) for k in jinsui.tables()]
+    names += [jinsui.raw_name(k) for k in jinsui_keys()]
+    names += [zairyu.age_raw_name(y) for y in zairyu.age_years()]
     return sorted(names + [zairyu.raw_name(y) for y in zairyu.years()])
+
+
+def jinsui_keys() -> tuple[str, ...]:
+    """総人口の系列の 4 ファイル＋年齢別の 5 ファイル（t1_2025 は両方が使うので 1 回）。"""
+    return tuple(dict.fromkeys((*jinsui.tables(), *jinsui.age_tables())))
 
 
 def test_fetch_does_not_download_a_workbook_that_is_already_in_raw(fx: SimpleNamespace) -> None:
@@ -256,6 +267,106 @@ def test_build_panel_rejects_duplicate_keys() -> None:
         build_panel([row(), row(value=2)])
 
 
+# ---- npa_hanzai_tokei: 表 45 年次別 犯行時の年齢・性別 検挙人員 -------------------------------
+
+
+def npa_age_ctx(fx: SimpleNamespace, age: bytes | None = None) -> Context:
+    """npa_ctx plus 表 45, restricted to the source."""
+    payload = fx.xlsx_bytes(fx.age_sheets()) if age is None else age
+    base = npa_ctx(fx, **{npa.url("R07", "age"): payload})
+    return Context(
+        fetcher=base.fetcher, raw=base.raw, tables=base.tables, sources=frozenset({npa.SOURCE})
+    )
+
+
+def test_fetch_stores_the_age_table_once(fx: SimpleNamespace) -> None:
+    ctx = npa_age_ctx(fx)
+
+    result = PIPELINE.run(Stage.FETCH, ctx)
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    assert "crime-japan/npa_hanzai_tokei/R07_045.xlsx" in result.written
+    record = next(r for r in ctx.raw.records() if r.name == "R07_045.xlsx")
+    assert record.url == "https://www.npa.go.jp/toukei/soubunkan/R07/excel/R07_045.xlsx"
+    assert record.license == npa.LICENSE
+    assert ctx.fetcher.requested.count(npa.url("R07", "age")) == 1
+
+
+def test_fetch_does_not_store_an_age_table_payload_that_is_not_xlsx(fx: SimpleNamespace) -> None:
+    ctx = npa_age_ctx(fx, b"<html>Access Denied</html>")
+
+    result = PIPELINE.run(Stage.FETCH, ctx)
+
+    assert any(s.startswith("R07_045.xlsx: non-xlsx payload") for s in result.skipped)
+    assert "R07_045.xlsx" not in [r.name for r in ctx.raw.records()]
+
+
+def test_stage_writes_the_age_table(fx: SimpleNamespace) -> None:
+    ctx = npa_age_ctx(fx)
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == (OFFENSES_TABLE, FOREIGN_TABLE, NPA_AGE_TABLE)
+    assert NPA_AGE_TABLE == "staged/npa/hanzai_tokei_age"
+    rows = ctx.tables.read_table(NPA_AGE_TABLE)
+    assert len(rows) == 3 * 2 * 9 * 2 and tuple(rows[0]) == npa.AGE_COLUMNS
+    total = sum(
+        int(str(r["arrested_persons"]))
+        for r in rows
+        if (r["crime_label"], r["year"]) == ("刑法犯総数", 2025)
+    )
+    assert total == fx.metrics(700, 2025)[2]  # 表 3 の刑法犯総数・全国の検挙人員
+
+
+def test_stage_does_not_write_an_age_table_that_disagrees_with_table_3(
+    fx: SimpleNamespace,
+) -> None:
+    # 2023 年は表 3（2024・2025 年）に無い → 照合できない年を含む表は書かない
+    ctx = npa_age_ctx(fx, fx.xlsx_bytes(fx.age_sheets((2023, 2024, 2025))))
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == (OFFENSES_TABLE, FOREIGN_TABLE)
+    assert any(
+        s.startswith(f"{NPA_AGE_TABLE}: check failed") and "2023" in s for s in result.skipped
+    )
+    assert NPA_AGE_TABLE not in ctx.tables.list_tables()
+
+
+def test_stage_does_not_write_an_age_table_without_table_3(fx: SimpleNamespace) -> None:
+    ctx = npa_age_ctx(fx)
+    ctx.fetcher.responses[npa.url("R07", "offenses")] = b"<html></html>"
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == (FOREIGN_TABLE,)
+    assert any(s.startswith(f"{NPA_AGE_TABLE}: check failed") for s in result.skipped)
+
+
+def test_stage_skips_an_age_table_whose_layout_is_not_recognised(fx: SimpleNamespace) -> None:
+    ctx = npa_age_ctx(fx, fx.xlsx_bytes(fx.foreign_sheet(129)))
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == (OFFENSES_TABLE, FOREIGN_TABLE)
+    assert any(s.startswith("R07_045.xlsx: layout not recognised") for s in result.skipped)
+
+
+def test_mart_is_the_same_with_and_without_the_age_table(fx: SimpleNamespace) -> None:
+    # 年齢の次元は panel に無い: staged だけで、mart は変わらない
+    with_age, without = npa_age_ctx(fx), npa_ctx(fx)
+    for ctx in (with_age, without):
+        for stage in (Stage.FETCH, Stage.STAGE, Stage.MART):
+            PIPELINE.run(stage, ctx)
+
+    assert NPA_AGE_TABLE in with_age.tables.list_tables()
+    assert with_age.tables.read_table(PANEL_TABLE) == without.tables.read_table(PANEL_TABLE)
+
+
 # ---- moj_hakusho: 法務省 犯罪白書 資料 1-1・1-2 ---------------------------------------------
 
 
@@ -403,7 +514,8 @@ def test_mart_reports_white_paper_tables_that_fail_their_cross_check(
 
 
 def jinsui_ctx(fx: SimpleNamespace, jfx: SimpleNamespace, **extra: bytes) -> Context:
-    responses = {jinsui.url(k): fx.xlsx_bytes(sheets) for k, sheets in jfx.books().items()}
+    books = {**jfx.books(), **jfx.age_books()}
+    responses = {jinsui.url(k): fx.xlsx_bytes(sheets) for k, sheets in books.items()}
     responses.update(extra)
     return Context(
         fetcher=FakeFetcher(responses),
@@ -420,12 +532,12 @@ def test_fetch_stores_the_population_files_once(fx: SimpleNamespace, jfx: Simple
     again = PIPELINE.run(Stage.FETCH, ctx)
 
     assert result.written == tuple(
-        f"crime-japan/estat_jinsui/{jinsui.raw_name(k)}" for k in jinsui.tables()
+        f"crime-japan/estat_jinsui/{jinsui.raw_name(k)}" for k in jinsui_keys()
     )
     assert result.skipped == () and again.written == ()
-    assert len(ctx.fetcher.requested) == 4
+    assert len(ctx.fetcher.requested) == 9  # 2025 年のファイルは 1 回だけ
     assert {r.license for r in ctx.raw.records()} == {jinsui.LICENSE}
-    assert [r.url for r in ctx.raw.records()] == [jinsui.url(k) for k in jinsui.tables()]
+    assert [r.url for r in ctx.raw.records()] == [jinsui.url(k) for k in jinsui_keys()]
 
 
 def test_fetch_does_not_store_a_population_payload_that_is_not_xlsx(
@@ -445,7 +557,7 @@ def test_stage_writes_the_population_table(fx: SimpleNamespace, jfx: SimpleNames
 
     result = PIPELINE.run(Stage.STAGE, ctx)
 
-    assert result.written == (JINSUI_TABLE,) and result.skipped == ()
+    assert result.written == (JINSUI_TABLE, JINSUI_AGE_TABLE) and result.skipped == ()
     assert JINSUI_TABLE == "staged/estat/jinsui_national"
     rows = ctx.tables.read_table(JINSUI_TABLE)
     # 1946–2000, 2000–2020, 2020–2024, 2025 年 × 2 区分 × 3 性別
@@ -465,7 +577,7 @@ def test_stage_writes_no_population_table_when_a_file_is_not_recognised(
 
     assert result.written == ()
     assert any(s.startswith("t1_2025.xlsx: layout not recognised") for s in result.skipped)
-    assert JINSUI_TABLE not in ctx.tables.list_tables()
+    assert ctx.tables.list_tables() == []
 
 
 def test_mart_adds_the_population_to_the_panel(fx: SimpleNamespace, jfx: SimpleNamespace) -> None:
@@ -502,11 +614,90 @@ def test_mart_reports_population_files_that_disagree(
     assert any(s.startswith("estat_jinsui: check failed") for s in result.skipped)
 
 
+def test_stage_writes_the_population_by_age_table(
+    fx: SimpleNamespace, jfx: SimpleNamespace
+) -> None:
+    ctx = jinsui_ctx(fx, jfx)
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    PIPELINE.run(Stage.STAGE, ctx)
+
+    assert JINSUI_AGE_TABLE == "staged/estat/jinsui_age"
+    rows = ctx.tables.read_table(JINSUI_AGE_TABLE)
+    assert len(rows) == 10 * 101 * 2 and tuple(rows[0]) == jinsui.AGE_COLUMNS
+    assert sorted({r["year"] for r in rows}) == list(range(2016, 2026))
+    assert [(r["year"], r["age"], r["sex"]) for r in rows[:3]] == [
+        (2016, 0, "male"),
+        (2016, 0, "female"),
+        (2016, 1, "male"),
+    ]
+
+
+def test_stage_writes_no_population_by_age_table_when_a_year_is_not_recognised(
+    fx: SimpleNamespace, jfx: SimpleNamespace
+) -> None:
+    # 年の欠けた年齢別人口は基準率の分母に使えない。総人口の系列はそのまま書く
+    wrong = fx.xlsx_bytes({"第１表": jfx.db_sheet(2021)})
+    ctx = jinsui_ctx(fx, jfx, **{jinsui.url("age_2022"): wrong})
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == (JINSUI_TABLE,)
+    assert any(s.startswith("age_2022.xlsx: layout not recognised") for s in result.skipped)
+    assert JINSUI_AGE_TABLE not in ctx.tables.list_tables()
+
+
+def test_stage_writes_no_population_by_age_table_that_disagrees_with_the_national_series(
+    fx: SimpleNamespace, jfx: SimpleNamespace
+) -> None:
+    sheet = jfx.db_sheet(2023)
+    sheet[9][10] += 1  # 総数 男女計
+    sheet[9][11] += 1  # 総数 男（表の中の検算は通るが、総人口の系列と 1 違う）
+    ctx = jinsui_ctx(fx, jfx, **{jinsui.url("age_2023"): fx.xlsx_bytes({"第１表": sheet})})
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == (JINSUI_TABLE,)
+    assert any(
+        s.startswith(f"{JINSUI_AGE_TABLE}: check failed") and "2023" in s for s in result.skipped
+    )
+    assert JINSUI_AGE_TABLE not in ctx.tables.list_tables()
+
+
+def test_stage_writes_no_population_by_age_table_without_the_national_series(
+    fx: SimpleNamespace, jfx: SimpleNamespace
+) -> None:
+    ctx = jinsui_ctx(fx, jfx, **{jinsui.url("t5_2020_2024"): b"<html></html>"})
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == ()
+    assert any(s.startswith(f"{JINSUI_AGE_TABLE}: check failed") for s in result.skipped)
+
+
+def test_mart_population_rows_do_not_depend_on_the_age_files(
+    fx: SimpleNamespace, jfx: SimpleNamespace
+) -> None:
+    missing = {jinsui.url(k): b"<html></html>" for k in jinsui.age_tables() if k != "t1_2025"}
+    full, partial = jinsui_ctx(fx, jfx), jinsui_ctx(fx, jfx, **missing)
+    for ctx in (full, partial):
+        for stage in (Stage.FETCH, Stage.STAGE, Stage.MART):
+            PIPELINE.run(stage, ctx)
+
+    assert JINSUI_AGE_TABLE not in partial.tables.list_tables()
+    assert full.tables.read_table(JINSUI_TABLE) == partial.tables.read_table(JINSUI_TABLE)
+    assert full.tables.read_table(PANEL_TABLE) == partial.tables.read_table(PANEL_TABLE)
+
+
 # ---- estat_zairyu: e-Stat 在留外国人統計 第 1 表（各年末の在留外国人数）-----------------------
 
 
 def zairyu_ctx(fx: SimpleNamespace, zfx: SimpleNamespace, **extra: bytes) -> Context:
     responses = {zairyu.url(y): fx.xlsx_bytes(sheets) for y, sheets in zfx.books().items()}
+    responses |= {zairyu.age_url(y): fx.xlsx_bytes(b) for y, b in zfx.age_books().items()}
     responses.update(extra)
     return Context(
         fetcher=FakeFetcher(responses),
@@ -524,11 +715,13 @@ def test_fetch_stores_the_foreign_resident_files_once(
     result = PIPELINE.run(Stage.FETCH, ctx)
     again = PIPELINE.run(Stage.FETCH, ctx)
 
-    assert result.written == tuple(
-        f"crime-japan/estat_zairyu/{zairyu.raw_name(y)}" for y in zairyu.years()
+    assert result.written == (
+        *(f"crime-japan/estat_zairyu/{zairyu.raw_name(y)}" for y in zairyu.years()),
+        *(f"crime-japan/estat_zairyu/{zairyu.age_raw_name(y)}" for y in zairyu.age_years()),
     )
     assert result.skipped == () and again.written == ()
-    assert len(ctx.fetcher.requested) == 14
+    assert len(ctx.fetcher.requested) == 14 + 10
+    assert [r.url for r in ctx.raw.records()][14:] == [zairyu.age_url(y) for y in range(2016, 2026)]
     assert {r.license for r in ctx.raw.records()} == {zairyu.LICENSE}
 
 
@@ -540,7 +733,7 @@ def test_fetch_does_not_store_a_foreign_resident_payload_that_is_not_xlsx(
     result = PIPELINE.run(Stage.FETCH, ctx)
 
     assert any(s.startswith("zairyu_2020_12.xlsx: non-xlsx payload") for s in result.skipped)
-    assert len(ctx.raw.records()) == 13
+    assert len(ctx.raw.records()) == 13 + 10
 
 
 def test_stage_writes_one_row_per_year_end(fx: SimpleNamespace, zfx: SimpleNamespace) -> None:
@@ -549,7 +742,7 @@ def test_stage_writes_one_row_per_year_end(fx: SimpleNamespace, zfx: SimpleNames
 
     result = PIPELINE.run(Stage.STAGE, ctx)
 
-    assert result.written == (ZAIRYU_TABLE,) and result.skipped == ()
+    assert result.written == (ZAIRYU_TABLE, ZAIRYU_AGE_TABLE) and result.skipped == ()
     assert ZAIRYU_TABLE == "staged/estat/zairyu_national"
     rows = ctx.tables.read_table(ZAIRYU_TABLE)
     assert [r["year"] for r in rows] == list(range(2012, 2026))
@@ -599,3 +792,223 @@ def test_mart_adds_no_foreign_residents_when_a_year_is_missing(
 
     assert result.written == ()
     assert any(s.startswith("estat_zairyu: check failed") for s in result.skipped)
+
+
+def test_stage_writes_the_foreign_residents_by_age_table(
+    fx: SimpleNamespace, zfx: SimpleNamespace
+) -> None:
+    ctx = zairyu_ctx(fx, zfx)
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    PIPELINE.run(Stage.STAGE, ctx)
+
+    assert ZAIRYU_AGE_TABLE == "staged/estat/zairyu_age"
+    rows = ctx.tables.read_table(ZAIRYU_AGE_TABLE)
+    # 各歳 81 区分（2016・2017 は不詳つき 82）× 男女、2022 年末から 5 歳階級 17 × 男・女・その他
+    assert len(rows) == 2 * 82 * 2 + 4 * 81 * 2 + 4 * 17 * 3
+    assert tuple(rows[0]) == zairyu.AGE_COLUMNS
+    assert sorted({r["year"] for r in rows}) == list(range(2016, 2026))
+    for year in (2016, 2021, 2025):
+        total = sum(int(str(r["foreign_residents"])) for r in rows if r["year"] == year)
+        assert total == zfx.total(year)
+
+
+def test_stage_leaves_out_a_year_whose_age_table_cannot_be_read(
+    fx: SimpleNamespace, zfx: SimpleNamespace
+) -> None:
+    wrong = fx.xlsx_bytes(zfx.age_books()[2023])
+    ctx = zairyu_ctx(fx, zfx, **{zairyu.age_url(2024): wrong})
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == (ZAIRYU_TABLE, ZAIRYU_AGE_TABLE)
+    assert any(
+        s.startswith("zairyu_age_2024_12.xlsx: layout not recognised") for s in result.skipped
+    )
+    years = {r["year"] for r in ctx.tables.read_table(ZAIRYU_AGE_TABLE)}
+    assert years == set(range(2016, 2026)) - {2024}
+
+
+def test_stage_leaves_out_a_year_whose_ages_disagree_with_the_year_end_total(
+    fx: SimpleNamespace, zfx: SimpleNamespace
+) -> None:
+    sheets = zfx.age_books()[2019]
+    total_row = next(iter(sheets.values()))[5]
+    for col in (1, 2, 4):  # 総数 計・男、0 歳 男: 表の中の検算は通るが、第 1 表より 1 多い
+        total_row[col] += 1
+    ctx = zairyu_ctx(fx, zfx, **{zairyu.age_url(2019): fx.xlsx_bytes(sheets)})
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert any(
+        s.startswith("zairyu_age_2019_12.xlsx: check failed") and "2019" in s
+        for s in result.skipped
+    )
+    assert 2019 not in {r["year"] for r in ctx.tables.read_table(ZAIRYU_AGE_TABLE)}
+
+
+def test_stage_leaves_out_an_age_year_without_a_year_end_total(
+    fx: SimpleNamespace, zfx: SimpleNamespace
+) -> None:
+    ctx = zairyu_ctx(fx, zfx, **{zairyu.url(2020): b"<html></html>"})
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert any(s.startswith("zairyu_age_2020_12.xlsx: check failed") for s in result.skipped)
+    assert 2020 not in {r["year"] for r in ctx.tables.read_table(ZAIRYU_AGE_TABLE)}
+
+
+def test_mart_foreign_resident_rows_do_not_depend_on_the_age_files(
+    fx: SimpleNamespace, zfx: SimpleNamespace
+) -> None:
+    missing = {zairyu.age_url(y): b"<html></html>" for y in zairyu.age_years()}
+    full, partial = zairyu_ctx(fx, zfx), zairyu_ctx(fx, zfx, **missing)
+    for ctx in (full, partial):
+        for stage in (Stage.FETCH, Stage.STAGE, Stage.MART):
+            PIPELINE.run(stage, ctx)
+
+    assert ZAIRYU_AGE_TABLE not in partial.tables.list_tables()
+    assert full.tables.read_table(PANEL_TABLE) == partial.tables.read_table(PANEL_TABLE)
+
+
+# ---- npa_sotai: 警察庁 組織犯罪の情勢 図表 3-10（在留資格別検挙人員）--------------------------
+
+
+def sotai_ctx(
+    fx: SimpleNamespace, sfx: SimpleNamespace, payload: bytes | None = None, *, bump: int = 0
+) -> Context:
+    """図表 3-10 の CSV と、照合先の犯罪統計書 令和 7 年版（年次別 外国人は 2016–2025 年）。"""
+    foreign = fx.foreign_sheet(129, sfx.YEARS, bump=bump)
+    responses = {
+        npa.url("R07", "offenses"): fx.xlsx_bytes(fx.offense_sheets()),
+        npa.url("R07", "foreign"): fx.xlsx_bytes(foreign),
+        sotai.URL: sfx.csv() if payload is None else payload,
+    }
+    return Context(
+        fetcher=FakeFetcher(responses),
+        raw=InMemoryRawStore(),
+        tables=InMemoryTableStore(),
+        sources=frozenset({npa.SOURCE, sotai.SOURCE}),
+    )
+
+
+def only_sotai(ctx: Context) -> Context:
+    return Context(
+        fetcher=ctx.fetcher, raw=ctx.raw, tables=ctx.tables, sources=frozenset({sotai.SOURCE})
+    )
+
+
+def test_fetch_stores_the_status_table_once_with_licence(
+    fx: SimpleNamespace, sfx: SimpleNamespace
+) -> None:
+    ctx = only_sotai(sotai_ctx(fx, sfx))
+
+    result = PIPELINE.run(Stage.FETCH, ctx)
+    again = PIPELINE.run(Stage.FETCH, ctx)
+
+    assert result.written == ("crime-japan/npa_sotai/R07_sotai_0310.csv",)
+    assert result.skipped == () and again.written == ()
+    assert ctx.fetcher.requested == [sotai.URL]  # type: ignore[attr-defined]
+    (record,) = ctx.raw.records()
+    assert (record.url, record.license) == (sotai.URL, "PDL1.0（出典：警察庁ウェブサイト）")
+    assert any("R07_sotai_0310.csv" in n and "already in raw" in n for n in again.notes)
+
+
+def test_fetch_does_not_store_a_status_payload_that_is_not_the_table(
+    fx: SimpleNamespace, sfx: SimpleNamespace
+) -> None:
+    ctx = only_sotai(sotai_ctx(fx, sfx, b"<html>Access Denied</html>"))
+
+    result = PIPELINE.run(Stage.FETCH, ctx)
+
+    assert result.written == ()
+    assert any(s.startswith("R07_sotai_0310.csv: not the table") for s in result.skipped)
+    assert ctx.raw.records() == []
+
+
+def test_stage_writes_the_status_table(fx: SimpleNamespace, sfx: SimpleNamespace) -> None:
+    ctx = sotai_ctx(fx, sfx)
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == (OFFENSES_TABLE, FOREIGN_TABLE, SOTAI_TABLE)
+    assert SOTAI_TABLE == "staged/npa/sotai_status"
+    rows = ctx.tables.read_table(SOTAI_TABLE)
+    assert len(rows) == 260 and tuple(rows[0]) == sotai.COLUMNS
+
+
+def test_stage_checks_the_status_table_against_the_staged_yearbook(
+    fx: SimpleNamespace, sfx: SimpleNamespace
+) -> None:
+    # 犯罪統計書の staged が先にあれば、図表 3-10 だけの stage でも照合して書ける
+    ctx = sotai_ctx(fx, sfx)
+    PIPELINE.run(Stage.FETCH, ctx)
+    PIPELINE.run(Stage.STAGE, ctx)
+    ctx.tables.write_table(SOTAI_TABLE, [{"iso3": "stale"}])
+
+    result = PIPELINE.run(Stage.STAGE, only_sotai(ctx))
+
+    assert result.written == (SOTAI_TABLE,) and result.skipped == ()
+    assert len(ctx.tables.read_table(SOTAI_TABLE)) == 260
+
+
+def test_stage_does_not_write_the_status_table_without_the_staged_yearbook(
+    fx: SimpleNamespace, sfx: SimpleNamespace
+) -> None:
+    ctx = only_sotai(sotai_ctx(fx, sfx))
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == ()
+    assert any(
+        s.startswith(f"{SOTAI_TABLE}: cannot be checked") and FOREIGN_TABLE in s
+        for s in result.skipped
+    )
+    assert ctx.tables.list_tables() == []
+
+
+def test_stage_does_not_write_a_status_table_that_disagrees_with_the_yearbook(
+    fx: SimpleNamespace, sfx: SimpleNamespace
+) -> None:
+    ctx = sotai_ctx(fx, sfx, bump=1)
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == (OFFENSES_TABLE, FOREIGN_TABLE)
+    assert any(s.startswith(f"{SOTAI_TABLE}: check failed") for s in result.skipped)
+    assert SOTAI_TABLE not in ctx.tables.list_tables()
+
+
+def test_stage_skips_a_status_table_whose_layout_is_not_recognised(
+    fx: SimpleNamespace, sfx: SimpleNamespace
+) -> None:
+    rows = sfx.rows()
+    rows[2][7] = "R1"
+    ctx = sotai_ctx(fx, sfx, sfx.csv(rows))
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert any(s.startswith("R07_sotai_0310.csv: layout not recognised") for s in result.skipped)
+    assert SOTAI_TABLE not in ctx.tables.list_tables()
+
+
+def test_mart_does_not_read_the_status_table(fx: SimpleNamespace, sfx: SimpleNamespace) -> None:
+    ctx = sotai_ctx(fx, sfx)
+    for stage in (Stage.FETCH, Stage.STAGE):
+        PIPELINE.run(stage, ctx)
+    PIPELINE.run(Stage.MART, ctx)
+    before = ctx.tables.read_table(PANEL_TABLE)
+    ctx.tables.write_table(SOTAI_TABLE, [{"iso3": "changed"}])
+
+    result = PIPELINE.run(Stage.MART, ctx)
+
+    assert result.written == (PANEL_TABLE,)
+    assert ctx.tables.read_table(PANEL_TABLE) == before
+    assert not [r for r in before if r["source"] == sotai.SOURCE]

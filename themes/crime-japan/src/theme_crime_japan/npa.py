@@ -10,6 +10,8 @@ added by appending to ``EDITIONS`` *after* looking at its files — the parsers 
   sheet has the national figures for 10 years and the prefectures for the edition year only.
 - 「年次別 外国人による犯罪の検挙件数及び検挙人員」(表 129 in R07, 131 in H30): 刑法犯／特別法犯 ×
   10 years × 総数／来日外国人／その他の外国人.
+- 表 45「年次別 犯行時の年齢・性別 検挙人員」(令和 7 年版のみ): 罪種 × 10 years × 年齢階級 ×
+  計／うち女. 国籍の区別はない（外国人を含む全体）。H4 の間接標準化の基準率の分子。
 """
 
 import io
@@ -45,6 +47,8 @@ class Edition:
     ext: str
     # 年次別 外国人 の表番号。10 年分載るので、系列に必要な年版だけに持たせる（None = 取らない）。
     foreign_table_no: int | None = None
+    # 年次別 犯行時の年齢・性別 検挙人員 の表番号（None = 取らない）。
+    age_table_no: int | None = None
     juyo_codes: tuple[str, ...] = JUYO_CODES
     # Path of a table file under ``directory``; older editions use other digits / folders.
     file_pattern: str = "excel/{code}_{no:03d}.{ext}"
@@ -65,7 +69,7 @@ def _editions() -> dict[str, Edition]:
             Edition(f"R{n:02d}", 2018 + n, f"toukei/soubunkan/R{n:02d}", "xlsx")
             for n in range(1, 7)
         ),
-        Edition("R07", 2025, "toukei/soubunkan/R07", "xlsx", 129),
+        Edition("R07", 2025, "toukei/soubunkan/R07", "xlsx", 129, age_table_no=45),
     ]
     return {e.code: e for e in out}
 
@@ -94,16 +98,19 @@ Sheets = dict[str, Rows]
 
 
 def keys(edition: str) -> tuple[str, ...]:
-    """Tables taken from this edition: 表 3 always, 年次別 外国人 where the edition is needed."""
-    return ("offenses", "foreign") if EDITIONS[edition].foreign_table_no else ("offenses",)
+    """Tables taken from this edition: 表 3 always, 年次別 外国人 / 年齢・性別 where needed."""
+    e = EDITIONS[edition]
+    optional = (("foreign", e.foreign_table_no), ("age", e.age_table_no))
+    return ("offenses", *(key for key, no in optional if no))
 
 
 def table_no(edition: str, key: str) -> int:
     if key == "offenses":
         return OFFENSES_TABLE_NO
-    n = EDITIONS[edition].foreign_table_no
+    e = EDITIONS[edition]
+    n = e.age_table_no if key == "age" else e.foreign_table_no
     if n is None:
-        msg = f"{edition}: the foreign table is not taken from this edition"
+        msg = f"{edition}: the {key} table is not taken from this edition"
         raise ValueError(msg)
     return n
 
@@ -489,6 +496,201 @@ def parse_foreign(sheets: Mapping[str, Rows], edition: str) -> list[dict[str, ob
     for code, ys in years.items():
         _check_years(ys, e, f"{edition}: 外国人 {code}")
     return out
+
+
+# ---- 表 45 年次別 犯行時の年齢・性別 検挙人員 ----------------------------------------------
+
+AGE_CLASSES: tuple[str, ...] = (
+    *("14-15", "16-17", "18-19"),  # 20 歳未満
+    *("20-24", "25-29", "30-39", "40-49", "50-59", "60+"),  # 20 歳以上
+)
+_AGE_YOUNG = 3  # the first three classes add up to 「20歳未満 計」
+AGE_SEXES: tuple[str, ...] = ("male", "female")
+AGE_COLUMNS: tuple[str, ...] = (
+    "iso3",
+    "year",
+    "crime_label",
+    "age_class",
+    "sex",
+    "arrested_persons",
+    "edition",
+    "table_no",
+    "source",
+)
+AGE_TOTAL_LABEL = "刑法犯総数"
+_AGE_HEAD = "罪種・年次"
+# Header cells (NFKC, no whitespace) of the 12 pairs 計／うち女, left to right, as (行 1, 行 2):
+# 総数, 20歳未満 計 + 3 階級, 20歳以上 計 + 6 階級.
+_AGE_PAIRS: tuple[tuple[str, str], ...] = (
+    ("総数", ""),
+    ("20歳未満", "計"),
+    ("", "14歳・15歳"),
+    ("", "16歳・17歳"),
+    ("", "18歳・19歳"),
+    ("20歳以上", "計"),
+    ("20歳以上", "20歳~24歳"),
+    ("", "25歳~29歳"),
+    ("", "30歳~39歳"),
+    ("", "40歳~49歳"),
+    ("", "50歳~59歳"),
+    ("", "60歳以上"),
+)
+
+
+def _nfkc(v: object) -> str:
+    return unicodedata.normalize("NFKC", _squash(v))
+
+
+def _age_columns(rows: Rows, h: int, where: str) -> int:
+    """Column of 「総数 計」; the 12 pairs follow two columns apart. Stops on any other header."""
+    head = [_nfkc(c) for c in rows[h]]
+    start = head.index("総数") if "総数" in head else -1
+    ok = start >= 1
+    for k, (top, sub) in enumerate(_AGE_PAIRS):
+        i = start + 2 * k
+        ok = (
+            ok
+            and _nfkc(_cell(rows[h], i)) == top
+            and _nfkc(_cell(_cell_row(rows, h + 1), i)) == sub
+        )
+        kind = _nfkc(_cell(_cell_row(rows, h + 2), i))
+        ok = ok and kind == ("総数" if k == 0 else "計")
+        ok = ok and _nfkc(_cell(_cell_row(rows, h + 2), i + 1)) == "うち)"
+        ok = ok and _nfkc(_cell(_cell_row(rows, h + 3), i + 1)) == "女"
+    if not ok:
+        msg = f"{where}: header columns changed (総数／20歳未満／20歳以上 × 計・うち女)"
+        raise ValueError(msg)
+    return start
+
+
+def _check_age_row(pairs: Sequence[tuple[int, int]], where: str) -> None:
+    """One table row: 12 × (計, うち女). 階級の和 = 小計、小計の和 = 総数（計・うち女とも）。"""
+    for k in (0, 1):
+        total, young, adult = pairs[0][k], pairs[1][k], pairs[5][k]
+        if sum(p[k] for p in pairs[2:5]) != young:
+            msg = f"{where}: 20 歳未満 計 {young} != 3 階級の和"
+            raise ValueError(msg)
+        if sum(p[k] for p in pairs[6:]) != adult:
+            msg = f"{where}: 20 歳以上 計 {adult} != 6 階級の和"
+            raise ValueError(msg)
+        if young + adult != total:
+            msg = f"{where}: 総数 {total} != 20 歳未満 計 + 20 歳以上 計 ({young} + {adult})"
+            raise ValueError(msg)
+    if any(not 0 <= female <= persons for persons, female in pairs):
+        msg = f"{where}: うち女 exceeds 計"
+        raise ValueError(msg)
+
+
+def _parse_age_sheet(
+    name: str, rows: Rows, edition: Edition, number: int
+) -> dict[str, list[dict[str, object]]]:
+    title = unicodedata.normalize("NFKC", "".join(_squash(c) for r in rows[:2] for c in r))
+    if not re.match(rf"^{number}年次別犯行時の年齢・性別検挙人員(\(つづき\))?$", title):
+        msg = f"{name}: title is not 表 {number} (年次別 犯行時の年齢・性別 検挙人員)"
+        raise ValueError(msg)
+    h = next((i for i, r in enumerate(rows) if _squash(_cell(r, 0)) == _AGE_HEAD), None)
+    if h is None:
+        msg = f"{name}: header row ({_AGE_HEAD}) not found"
+        raise ValueError(msg)
+    start = _age_columns(rows, h, name)
+    end = start + 2 * len(_AGE_PAIRS)
+    out: dict[str, list[dict[str, object]]] = {}
+    years: dict[str, list[int]] = {}
+    crime: str | None = None
+    for r in rows[h + 4 :]:
+        if not any(_squash(c) for c in r):
+            continue
+        label = _label(_cell(r, 0))
+        if label.startswith("注"):
+            break
+        m = re.match(r"^(\d{4})年$", _squash(_cell(r, start - 1)))
+        if label and label not in out:
+            crime = label
+            out[crime], years[crime] = [], []
+        elif label:
+            msg = f"{name}: offence {label!r} is printed twice"
+            raise ValueError(msg)
+        if m is None or crime is None:
+            msg = f"{name}: unrecognised row {[c for c in r[: start + 1]]!r}"
+            raise ValueError(msg)
+        year = int(m.group(1))
+        where = f"{name}: {crime} {year}"
+        if _squash(_cell(r, end)) != f"{year}年" or _label(_cell(r, end + 2)) != label:
+            msg = f"{where}: the labels at the right edge of the row differ from the left"
+            raise ValueError(msg)
+        cells = [_int(_cell(r, i), where) for i in range(start, end)]
+        pairs = [(cells[2 * k], cells[2 * k + 1]) for k in range(len(_AGE_PAIRS))]
+        _check_age_row(pairs, where)
+        years[crime].append(year)
+        classes = [*pairs[2:5], *pairs[6:]]
+        for age_class, (persons, female) in zip(AGE_CLASSES, classes, strict=True):
+            for sex, value in zip(AGE_SEXES, (persons - female, female), strict=True):
+                out[crime].append(
+                    {
+                        "iso3": "JPN",
+                        "year": year,
+                        "crime_label": crime,
+                        "age_class": age_class,
+                        "sex": sex,
+                        "arrested_persons": value,
+                        "edition": edition.code,
+                        "table_no": number,
+                        "source": SOURCE,
+                    }
+                )
+    for label, ys in years.items():
+        _check_years(ys, edition, f"{name}: {label}")
+    return out
+
+
+def parse_age(sheets: Mapping[str, Rows], edition: str) -> list[dict[str, object]]:
+    """表 45 の全シート → 1 行 = 年 × 罪種 × 年齢階級（9）× 性別（male = 計 − うち女 / female）。
+
+    検算（計・うち女とも）: 20 歳未満 計 = 3 階級の和、20 歳以上 計 = 6 階級の和、総数 = 両者の和、
+    うち女 ≤ 計、年が年版の年まで連続。欠損記号は実ファイルに無く、整数でないセルは止める。
+    """
+    e = EDITIONS[edition]
+    number = table_no(edition, "age")
+    out: list[dict[str, object]] = []
+    seen: set[str] = set()
+    for name, rows in sheets.items():
+        if not rows:
+            continue
+        for crime, crime_rows in _parse_age_sheet(name, rows, e, number).items():
+            if crime in seen:
+                msg = f"{name}: offence {crime!r} is printed twice"
+                raise ValueError(msg)
+            seen.add(crime)
+            out += crime_rows
+    if AGE_TOTAL_LABEL not in seen:
+        msg = f"{edition}: 表 {number} has no {AGE_TOTAL_LABEL} block"
+        raise ValueError(msg)
+    return out
+
+
+def check_age_against_offenses(
+    age: Sequence[Mapping[str, object]], offenses: Sequence[Mapping[str, object]]
+) -> None:
+    """表 45 の刑法犯総数（年齢階級 × 性別の和）= 表 3 の刑法犯総数・全国の検挙人員（最新年版）。
+
+    表 45 は表 3 と同じ検挙人員を年齢で分けたものなので、年ごとに一致しなければ止める。
+    """
+    summed: dict[int, int] = {}
+    for r in age:
+        if r["crime_label"] == AGE_TOTAL_LABEL:
+            year = int(str(r["year"]))
+            summed[year] = summed.get(year, 0) + int(str(r["arrested_persons"]))
+    used = [r for r in offenses if r["crime_code"] == AGE_TOTAL_LABEL and r["unit"] == "national"]
+    best, _ = _latest(used, ("year",), ("arrested_persons",), "offenses", "crime_code")
+    if not summed:
+        msg = f"表 45: no {AGE_TOTAL_LABEL} rows"
+        raise ValueError(msg)
+    for year, total in sorted(summed.items()):
+        row = best.get((year,))
+        if row is None or row["arrested_persons"] != total:
+            other = None if row is None else row["arrested_persons"]
+            msg = f"表 45 {AGE_TOTAL_LABEL} {year}: 年齢階級の和 {total} != 表 3 の検挙人員 {other}"
+            raise ValueError(msg)
 
 
 # ---- mart rows for marts/crime_japan_panel -----------------------------------------------

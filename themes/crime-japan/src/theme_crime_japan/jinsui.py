@@ -12,6 +12,9 @@ Four files cover 1920–2025 between them; each has its own layout:
 - ``age``（各年版 第 1 表「年齢（各歳）、男女別人口」）: the 総数 row of a single year.
 
 Years shared by two files (2000, 2020) or two sheets (2015) must agree, or the build stops.
+
+年齢（各歳）× 男女別の総人口（2016–2025 年、H4 の間接標準化の基準率の分母）は ``AGE_FILES`` の
+6 ファイルから ``parse_age`` で読む（様式 3 種: 長期時系列 第 4 表 / DB 形式 / 2025 年版）。
 """
 
 import re
@@ -37,6 +40,44 @@ FILES: dict[str, File] = {
     "t5_2020_2024": File("000040268859", 0, "t5"),
     "t1_2025": File("000040526742", 4, "age", 2025),
 }
+
+
+@dataclass(frozen=True)
+class AgeFile:
+    stat_inf_id: str
+    file_kind: int
+    layout: str  # t4 / db / age
+    years: tuple[int, ...]  # the years read from the file
+
+
+# 年齢（各歳）× 男女別。2025 年は総人口の系列と同じファイル（raw も 1 つ）。
+AGE_FILES: dict[str, AgeFile] = {
+    # 長期時系列 第 4 表。2015–2020 年のシートから 2016 年以降だけ読む（表 45 が 2016 年から）。
+    "t4_2000_2020": AgeFile("000013168604", 4, "t4", tuple(range(2016, 2021))),
+    "age_2021": AgeFile("000032191042", 0, "db", (2021,)),
+    "age_2022": AgeFile("000040045487", 0, "db", (2022,)),
+    "age_2023": AgeFile("000040166025", 0, "db", (2023,)),
+    "age_2024": AgeFile("000040268910", 0, "db", (2024,)),
+    "t1_2025": AgeFile(FILES["t1_2025"].stat_inf_id, FILES["t1_2025"].file_kind, "age", (2025,)),
+}
+AGE_YEARS = range(2016, 2026)
+TOP_AGE = 100  # 「100歳以上」。どのファイルも最高齢の階級は同じ
+AGE_SEXES: tuple[str, ...] = ("male", "female")
+AGE_COLUMNS: tuple[str, ...] = (
+    "iso3",
+    "year",
+    "age",
+    "sex",
+    "population_thousand",
+    "file",
+    "source",
+)
+# 年齢の和と総数の行の差の許容幅（千人）。各歳も総数も独立に千人単位へ丸めてあるので、和は総数と
+# ずれる。丸め誤差は 1 セルあたり ±0.5 の一様分布（標準偏差 0.29）で、101 歳階級の和と総数の差の
+# 標準偏差は sqrt(102 / 12) ≈ 2.9。実ファイル（2016–2025 年 × 男女計・男・女の 30 組、2026-11-29）
+# の差は最大 8（2020 年 女）。12 は約 4 標準偏差で、丸めだけで超える確率は 1 組あたり 1 万分の 1
+# 未満。年齢の行が 1 つ欠ける・重複する（数百千人）や桁の誤りは確実に超える。
+AGE_SUM_TOLERANCE = 12
 
 # 「昭和20年～46年は沖縄県を含まない」（長期時系列 第 1 表の注）。
 OKINAWA_EXCLUDED = range(1945, 1972)
@@ -66,8 +107,12 @@ def tables() -> tuple[str, ...]:
     return tuple(FILES)
 
 
+def age_tables() -> tuple[str, ...]:
+    return tuple(AGE_FILES)
+
+
 def url(key: str) -> str:
-    f = FILES[key]
+    f = FILES[key] if key in FILES else AGE_FILES[key]
     return f"{BASE}?statInfId={f.stat_inf_id}&fileKind={f.file_kind}"
 
 
@@ -284,6 +329,274 @@ def parse(key: str, sheets: Mapping[str, Rows]) -> list[dict[str, object]]:
                     }
                 )
     return out
+
+
+# ---- 年齢（各歳）× 男女別 総人口 -----------------------------------------------------------
+
+_SEX_KEYS: tuple[str, ...] = tuple(sex for _, sex in SEXES)  # both / male / female
+_AgeCells = dict[tuple[int, int, str], int]  # (year, age, sex) -> 千人
+_AgeTotals = dict[tuple[int, str], int]  # (year, sex) -> 総数の行（千人）
+_AGE_TOTAL = -1  # 総数の行
+
+
+def _age_of(label: object, where: str) -> int | None:
+    """Row label → age, ``_AGE_TOTAL`` for 総数, None for an empty cell. Anything else stops."""
+    s = _squash(label)
+    if not s:
+        return None
+    if s == "総数":
+        return _AGE_TOTAL
+    if m := re.match(r"^(\d{1,3})(歳以上|歳)?$", s):
+        age = int(m.group(1))
+        if (m.group(2) == "歳以上") != (age == TOP_AGE) or age > TOP_AGE:
+            msg = f"{where}: the top age class is not 100 歳以上 ({s!r})"
+            raise ValueError(msg)
+        return age
+    msg = f"{where}: unknown age label {s!r}"
+    raise ValueError(msg)
+
+
+def _age_value(v: object, where: str) -> int:
+    value = _thousand(v, where)
+    if value is None:
+        msg = f"{where}: non-integer cell {v!r}"
+        raise ValueError(msg)
+    return value
+
+
+def _put_age(
+    cells: _AgeCells, totals: _AgeTotals, year: int, age: int, sex: str, value: int, where: str
+) -> None:
+    if age == _AGE_TOTAL:
+        if (year, sex) in totals:
+            msg = f"{where}: 総数 is printed twice"
+            raise ValueError(msg)
+        totals[(year, sex)] = value
+        return
+    if (year, age, sex) in cells:
+        msg = f"{where}: age {age} is printed twice"
+        raise ValueError(msg)
+    cells[(year, age, sex)] = value
+
+
+_T4_SHEET = "総人口（2015年～2020年）"
+_T4_TITLE = (
+    "第４表年齢（各歳）、男女別人口（各年10月1日現在）－総人口、日本人人口（2015年～2020年）"
+)
+
+
+def _age_t4(sheets: Mapping[str, Rows], key: str) -> tuple[_AgeCells, _AgeTotals]:
+    rows = sheets.get(_T4_SHEET)
+    where = f"{key} {_T4_SHEET}"
+    if not rows:
+        msg = f"{key}: sheet {_T4_SHEET} not found"
+        raise ValueError(msg)
+    if _squash(_cell(rows[0], 0)) != _T4_TITLE:
+        msg = f"{where}: title is not 第４表 年齢（各歳）、男女別人口 - 総人口（2015年～2020年）"
+        raise ValueError(msg)
+    h = next((i for i, r in enumerate(rows) if "男女計" in [_squash(c) for c in r]), None)
+    if h is None or h < 2:
+        msg = f"{where}: header row (男女計) not found"
+        raise ValueError(msg)
+    head = [_squash(c) for c in rows[h]]
+    columns: dict[int, int] = {}  # year -> column of 男女計
+    for i, c in enumerate(head):
+        if c != "男女計":
+            continue
+        # "2 0 1 5 年  1)" → "2015年1)". The footnote marks the census years.
+        m = re.match(r"^(\d{4})年(\d\))?$", _squash(_cell(rows[h - 2], i)))
+        if head[i : i + 3] != ["男女計", "男", "女"] or m is None or int(m.group(1)) in columns:
+            msg = f"{where}: header is not 年 × 男女計／男／女"
+            raise ValueError(msg)
+        columns[int(m.group(1))] = i
+    wanted = AGE_FILES[key].years
+    if any(y not in columns for y in wanted):
+        msg = f"{where}: the sheet has years {sorted(columns)}, not {wanted[0]}–{wanted[-1]}"
+        raise ValueError(msg)
+    cells: _AgeCells = {}
+    totals: _AgeTotals = {}
+    for r in rows[h + 1 :]:
+        text = _squash(_cell(r, 0))
+        if text.startswith(("*", "注")):
+            break
+        if text == "Age":
+            continue
+        age = _age_of(_cell(r, 0), where)
+        if age is None:
+            continue
+        for year in wanted:
+            for n, sex in enumerate(_SEX_KEYS):
+                at = f"{where}: {year} {text} {sex}"
+                value = _age_value(_cell(r, columns[year] + n), at)
+                _put_age(cells, totals, year, age, sex, value, at)
+    return cells, totals
+
+
+_DB_TITLE = "年齢(各歳)、男女別人口及び人口性比"
+
+
+def _age_db(sheets: Mapping[str, Rows], key: str) -> tuple[_AgeCells, _AgeTotals]:
+    found = [(name, rows) for name, rows in sheets.items() if rows]
+    if len(found) != 1:
+        msg = f"{key}: {len(found)} non-empty sheets (expected 1)"
+        raise ValueError(msg)
+    name, rows = found[0]
+    where = f"{key} {name}"
+    year = AGE_FILES[key].years[0]
+    h = next((i for i, r in enumerate(rows) if "時点" in [_squash(c) for c in r]), None)
+    if h is None or h < 2:
+        msg = f"{where}: header row (時点) not found"
+        raise ValueError(msg)
+    if not any(_squash(c) == _DB_TITLE for r in rows[:h] for c in r):
+        msg = f"{where}: title is not 年齢 (各歳) 、男女別人口及び人口性比"
+        raise ValueError(msg)
+    head = [_squash(c) for c in rows[h]]
+    when = head.index("時点")
+    columns = {
+        sex: i
+        for jp, sex in SEXES
+        for i in range(len(head))
+        if (_squash(_cell(rows[h - 2], i)), _squash(_cell(rows[h - 1], i))) == ("総人口", jp)
+    }
+    if (
+        _squash(_cell(rows[h], when + 1)) != "年齢"
+        or len(columns) != len(SEXES)
+        or any(head[i] != "千人" for i in columns.values())
+        or sum(_squash(c) == "総人口" for c in rows[h - 2]) != len(SEXES) + 1  # ＋人口性比
+    ):
+        msg = f"{where}: header is not 時点・年齢・総人口（男女計／男／女、千人）"
+        raise ValueError(msg)
+    cells: _AgeCells = {}
+    totals: _AgeTotals = {}
+    for r in rows[h + 1 :]:
+        if _cell(r, when) is None and _cell(r, when + 1) is None:
+            continue  # the note under the table
+        if _squash(_cell(r, when)) != f"{year}年10月1日現在":
+            msg = f"{where}: 時点 {_cell(r, when)!r} is not {year}年10月1日現在"
+            raise ValueError(msg)
+        age = _age_of(_cell(r, when + 1), where)
+        if age is None:
+            msg = f"{where}: a row has no age label"
+            raise ValueError(msg)
+        for sex, i in columns.items():
+            at = f"{where}: {_squash(_cell(r, when + 1))} {sex}"
+            _put_age(cells, totals, year, age, sex, _age_value(_cell(r, i), at), at)
+    return cells, totals
+
+
+def _age_single(sheets: Mapping[str, Rows], key: str) -> tuple[_AgeCells, _AgeTotals]:
+    found = [(name, rows) for name, rows in sheets.items() if rows]
+    if len(found) != 1:
+        msg = f"{key}: {len(found)} non-empty sheets (expected 1)"
+        raise ValueError(msg)
+    name, rows = found[0]
+    where = f"{key} {name}"
+    year = AGE_FILES[key].years[0]
+    if not any(
+        f"（{year}年10月1日現在）" in _squash(c).replace("１", "1") for r in rows[:8] for c in r
+    ):
+        msg = f"{where}: the table is not for {year}年10月1日現在"
+        raise ValueError(msg)
+    h = next((i for i, r in enumerate(rows) if "男女計" in [_squash(c) for c in r]), None)
+    if h is None:
+        msg = f"{where}: header row (男女計) not found"
+        raise ValueError(msg)
+    columns = _group_columns(rows, h, where)
+    first = min(columns.values())
+    cells: _AgeCells = {}
+    totals: _AgeTotals = {}
+    for r in rows[h + 1 :]:
+        # The label sits two columns before the figures (its English gloss is in between). The
+        # page break repeats the title and header: those rows have no figure in the value columns.
+        if not any(isinstance(c, int | float) for c in r[first:]):
+            continue
+        age = _age_of(_cell(r, first - 2), where)
+        if age is None:
+            msg = f"{where}: a row of figures has no age label"
+            raise ValueError(msg)
+        for sex in _SEX_KEYS:
+            at = f"{where}: {_squash(_cell(r, first - 2))} {sex}"
+            value = _age_value(_cell(r, columns[("total", sex)]), at)
+            _put_age(cells, totals, year, age, sex, value, at)
+    return cells, totals
+
+
+_AGE_LAYOUTS = {"t4": _age_t4, "db": _age_db, "age": _age_single}
+
+
+def parse_age(
+    key: str, sheets: Mapping[str, Rows]
+) -> tuple[list[dict[str, object]], dict[tuple[int, str], int]]:
+    """One file → (rows, totals)。rows: 1 行 = 年 × 年齢（0〜99、100 = 100 歳以上）× 性別（male /
+    female）の総人口（千人）。totals: (年, both / male / female) → 総数の行の値。
+
+    検算: 年齢が 0〜100 で欠けも重複もない、各歳で 男女計 = 男 + 女（丸めで ±1 まで）、総数の行も
+    同じ、年齢の和 = 総数（``AGE_SUM_TOLERANCE`` まで。男女計・男・女とも）。
+    """
+    if key not in AGE_FILES:
+        msg = f"{key}: not a file with population by single year of age"
+        raise ValueError(msg)
+    cells, totals = _AGE_LAYOUTS[AGE_FILES[key].layout](sheets, key)
+    out: list[dict[str, object]] = []
+    for year in AGE_FILES[key].years:
+        for sex in _SEX_KEYS:
+            ages = sorted(a for (y, a, s) in cells if (y, s) == (year, sex))
+            if ages != list(range(TOP_AGE + 1)):
+                missing = sorted(set(range(TOP_AGE + 1)) - set(ages))
+                msg = f"{key}: {year} {sex}: age rows are not 0–{TOP_AGE} (missing {missing})"
+                raise ValueError(msg)
+            if (year, sex) not in totals:
+                msg = f"{key}: {year} {sex}: 総数 row not found"
+                raise ValueError(msg)
+            summed = sum(cells[(year, a, sex)] for a in ages)
+            if abs(summed - totals[(year, sex)]) > AGE_SUM_TOLERANCE:
+                msg = f"{key}: {year} {sex}: 年齢の和 {summed} != 総数 {totals[(year, sex)]}"
+                raise ValueError(msg)
+        for age in (_AGE_TOTAL, *range(TOP_AGE + 1)):
+            both, male, female = (
+                totals[(year, s)] if age == _AGE_TOTAL else cells[(year, age, s)] for s in _SEX_KEYS
+            )
+            if abs(both - male - female) > 1:
+                what = "総数" if age == _AGE_TOTAL else f"{age} 歳"
+                msg = f"{key}: {year} {what}: 男女計 {both} != 男 + 女 ({male} + {female})"
+                raise ValueError(msg)
+            if age == _AGE_TOTAL:
+                continue
+            for sex in AGE_SEXES:
+                out.append(
+                    {
+                        "iso3": "JPN",
+                        "year": year,
+                        "age": age,
+                        "sex": sex,
+                        "population_thousand": cells[(year, age, sex)],
+                        "file": key,
+                        "source": SOURCE,
+                    }
+                )
+    return out, totals
+
+
+def check_age_totals(
+    totals: Mapping[tuple[int, str], int], national: Sequence[Mapping[str, object]]
+) -> None:
+    """年齢別の表の総数の行 = 総人口の年次系列（``parse`` の行、group = total）の同じ年・性別の値。
+
+    ``AGE_YEARS`` の全年 × 男女計・男・女が両方にあり、一致しなければ止める（同じ年が複数ファイルに
+    あれば、その全部と一致すること）。
+    """
+    series: dict[tuple[int, str], set[object]] = {}
+    for r in national:
+        if r["group"] == "total":
+            key = (int(str(r["year"])), str(r["sex"]))
+            series.setdefault(key, set()).add(r["population_thousand"])
+    for year in AGE_YEARS:
+        for sex in _SEX_KEYS:
+            mine, theirs = totals.get((year, sex)), series.get((year, sex))
+            if mine is None or theirs != {mine}:
+                shown = None if theirs is None else sorted(str(v) for v in theirs)
+                msg = f"年齢別人口 {year} {sex}: 総数 {mine} != 総人口の系列 {shown}"
+                raise ValueError(msg)
 
 
 # ---- mart rows for marts/crime_japan_panel -----------------------------------------------

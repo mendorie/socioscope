@@ -5,6 +5,7 @@ numbers are made up so that every check in ``npa.parse_offenses`` holds (prefect
 national row, 重要犯罪 = 6 罪種, 凶悪犯 = A-a..A-d, 刑法犯総数 = A..F).
 """
 
+import csv
 import io
 from types import SimpleNamespace
 
@@ -143,6 +144,52 @@ def foreign_sheet(
     return {str(table_no): rows}
 
 
+def spread(total: int, n: int) -> list[int]:
+    """*total* split over *n* cells as evenly as integers allow (the cells sum to *total*)."""
+    q, rem = divmod(total, n)
+    return [q + (1 if k < rem else 0) for k in range(n)]
+
+
+AGE_CRIMES: dict[str, tuple[str, ...]] = {"045-1": ("刑法犯総数", "殺人"), "045-2": ("窃盗",)}
+_AGE_BASE = {"刑法犯総数": 700, "殺人": 10, "窃盗": 300}
+
+
+def age_persons(crime: str, year: int) -> tuple[list[int], list[int]]:
+    """表 45 の 9 年齢階級の（計, うち女）。計の和は表 3 の同じ罪種の検挙人員（metrics()[2]）。"""
+    total = spread(metrics(_AGE_BASE[crime], year)[2], 9)
+    return total, [v // 4 for v in total]
+
+
+def age_sheet(name: str, years: tuple[int, ...] = (2024, 2025)) -> Rows:
+    """令和 7 年版 表 45 の 1 シート（1 ブロック = 罪種 × 年、列 = 総数・20 歳未満・20 歳以上）。"""
+    title = "年齢・性別検挙人員" + ("" if name == "045-1" else "(つづき)")
+    young = ["計", "１４歳・１５歳", "１６歳・１７歳", "１８歳・１９歳"]
+    adult = ["計", "２０歳～２４歳", "２５歳～２９歳", "３０歳～３９歳", "４０歳～４９歳"]
+    adult += ["５０歳～５９歳", "６０歳以上"]
+    rows: Rows = [[None] * 4 + ["45　年次別犯行時の"] + [None] * 11 + [title], []]
+    top: list[object] = ["罪種・年次", None, None, "総数", None, "２０歳未満", *[None] * 7]
+    rows.append([*top, "２０歳以上", None, "２０歳以上", *[None] * 11, "罪種・年次"])
+    rows.append([None] * 5 + [c for label in young + adult for c in (label, None)])
+    rows.append([None, None, None, "総数", " うち）", *["計", " うち）"] * 11])
+    rows.append([None, None, None, *[None, "女"] * 12])
+    for crime in AGE_CRIMES[name]:
+        for i, y in enumerate(years):
+            t, f = age_persons(crime, y)
+            cells = [sum(t), sum(f), sum(t[:3]), sum(f[:3])]
+            cells += [c for k in range(3) for c in (t[k], f[k])]
+            cells += [sum(t[3:]), sum(f[3:])]
+            cells += [c for k in range(3, 9) for c in (t[k], f[k])]
+            label = crime if i == 0 else None
+            rows.append([label, None, f"{y}年", *cells, f"{y}年", None, label])
+        rows.append([None] * 30)
+    rows.append([None, None, "　"])
+    return rows
+
+
+def age_sheets(years: tuple[int, ...] = (2024, 2025)) -> dict[str, Rows]:
+    return {name: age_sheet(name, years) for name in AGE_CRIMES}
+
+
 def xlsx_bytes(sheets: dict[str, Rows]) -> bytes:
     wb = openpyxl.Workbook()
     wb.remove(wb.active)
@@ -163,6 +210,9 @@ def fx() -> SimpleNamespace:
         offense_sheet=offense_sheet,
         offense_sheets=offense_sheets,
         foreign_sheet=foreign_sheet,
+        age_persons=age_persons,
+        age_sheet=age_sheet,
+        age_sheets=age_sheets,
         xlsx_bytes=xlsx_bytes,
     )
 
@@ -322,39 +372,140 @@ def jinsui_t5_sheet(years: range) -> Rows:
     return rows
 
 
+def jinsui_age_pop(year: int, age: int, sex: str) -> int:
+    """年齢（0〜99、100 = 100 歳以上）× 性別の総人口。年齢の和は jinsui_pop(year, "total", sex)。"""
+    if sex == "both":
+        return jinsui_age_pop(year, age, "male") + jinsui_age_pop(year, age, "female")
+    return spread(jinsui_pop(year, "total", sex), 101)[age]
+
+
+def _age_triple(year: int, age: int) -> list[object]:
+    return [jinsui_age_pop(year, age, s) for s in ("both", "male", "female")]
+
+
 def jinsui_age_sheet(year: int) -> Rows:
-    """各年版 第 1 表（年齢各歳、男女別人口）。総数の行と 0 歳の行だけ。"""
+    """各年版 第 1 表（年齢各歳、男女別人口）。50 歳の前に改ページ（見出しの繰り返し）が入る。"""
     pad: list[object] = [None] * 9
+    lead: list[object] = ["00100", " ", " ", "01", None, None, None]
+    title = "第１表   年  齢  （各  歳）、男  女  別  人  口"
+    groups = [
+        *pad,
+        "        総  人  口   Total population",
+        None,
+        None,
+        "    日 本 人 人 口   Japanese population",
+        None,
+        None,
+        "    外 国 人 人 口   Foreign population",
+    ]
     rows: Rows = [[], [], []]
-    rows.append(
-        [None] * 14
-        + [
-            "第１表   年  齢  （各  歳）、男  女  別  人  口",
-            f"－総人口、日本人人口、外国人人口（{year}年10月１日現在）",
-        ]
-    )
+    rows.append([None] * 14 + [title, f"－総人口、日本人人口、外国人人口（{year}年10月１日現在）"])
     rows += [[], [], [], [None] * 7 + ["（単位  千人）"], [], []]
-    rows.append(
-        [
-            *pad,
-            "        総  人  口   Total population",
-            None,
-            None,
-            "    日 本 人 人 口   Japanese population",
-            None,
-            None,
-            "    外 国 人 人 口   Foreign population",
-        ]
-    )
+    rows.append(groups)
     rows += [[], [None] * 7 + ["年      齢"]]
     rows.append([*pad, *["男 女 計", "男", "女"] * 3])
     rows += [[], [], [], []]
     t = [jinsui_pop(year, "total", s) for s in ("both", "male", "female")]
     j = [jinsui_pop(year, "japanese", s) for s in ("both", "male", "female")]
     f = [a - b for a, b in zip(t, j, strict=True)]
-    rows.append(["00100", " ", " ", "01", None, None, None, "総     数", "Total", *t, *j, *f])
-    rows.append(["00100", " ", " ", "01", None, None, None, "    0  歳", "years old"] + [9] * 9)
+    rows.append([*lead, "総     数", "Total", *t, *j, *f])
+    for age in range(101):
+        if age == 50:
+            rows += [[], [None] * 7 + ["  注)  国勢調査（不詳補完値）をあん分した人口"], []]
+            rows.append(
+                [None] * 14
+                + [title, f"－総人口、日本人人口、外国人人口（{year}年10月１日現在）（続き）"]
+            )
+            rows += [[None] * 7 + ["（単位  千人）"], groups, [None] * 7 + ["年      齢"]]
+            rows.append([*pad, *["男 女 計", "男", "女"] * 3])
+            rows.append([])
+        if age in (0, 50):
+            label: list[object] = [f"   {age:2d}  歳", "years old"]
+        elif age == 100:
+            label = ["  100 歳以上", "and over"]
+        else:
+            label = [f"   {age:2d}", None]
+        rows.append([*lead, *label, *_age_triple(year, age), *[9] * 6])
+    rows += [[], [None] * 7 + ["  注)  国勢調査（不詳補完値）をあん分した人口"]]
     return rows
+
+
+JINSUI_T4_SHEET = "総人口（2015年～2020年）"
+
+
+def jinsui_t4_sheet(years: range = range(2015, 2021)) -> Rows:
+    """長期時系列 第 4 表（年齢各歳、男女別人口）の総人口のシート。1 年 = 3 列。"""
+    n = 3 * len(years)
+    rows: Rows = [
+        [
+            "第４表   年  齢（各  歳）、男  女  別  人  口（各年10月1日現在）"
+            f"－総人口、日本人人口（{years[0]}年～{years[-1]}年）"
+        ],
+        [],
+        ["Table 4.   Population by Age (Single Year) and Sex"],
+        ["(単位　千人)"],
+        [],
+        [None] * 5 + ["　　　総  人  口", *[None] * 7, "               Total population"],
+    ]
+    labels: list[object] = []
+    for y in years:
+        spaced = " ".join(str(y))
+        mark = "  1)" if y == years[0] else "  2)" if y == years[-1] else ""
+        labels += [f"    {spaced} 年{mark}" if mark else f"{spaced} 年", None, None]
+    rows.append([None, None, *labels])
+    rows.append(["年      齢"])
+    rows.append([None, None, *["男 女 計", "男", "女"] * len(years)])
+    rows.append([])
+    rows.append(["Age", None, *["Both sexes", "Male", "Female"] * len(years)])
+    rows.append([None] * (2 + n))
+    totals = [jinsui_pop(y, "total", s) for y in years for s in ("both", "male", "female")]
+    rows.append(["総     数", "Total", *totals])
+    for age in range(101):
+        if age == 0:
+            label: list[object] = ["  0 歳", "years old"]
+        elif age == 100:
+            label = [" 100 歳以上", "and over"]
+        else:
+            label = [f" {age:2d}", None]
+        rows.append([*label, *[c for y in years for c in _age_triple(y, age)]])
+    rows += [[], ["*　補間補正人口である。"], ["注  1） 国勢調査による人口"]]
+    return rows
+
+
+def jinsui_db_sheet(year: int) -> Rows:
+    """各年版 第 1 表の DB 形式（2021–2024 年）: 時点・年齢・総人口 3 列・人口性比・日本人人口…。"""
+    lead: list[object] = ["00100", " ", " ", "01", None, None, None]
+    rows: Rows = [[None] * 10 + list(range(1, 9)), [], []]
+    rows.append([None] * 7 + ["統計名：", "人口推計"])
+    rows.append([None] * 7 + ["統計表番号：", "第１表"])
+    rows.append([None] * 7 + ["表題：", "年齢 (各歳) 、男女別人口及び人口性比"])
+    rows.append([None] * 10 + ["総人口"] * 4 + ["日本人人口"] * 4)
+    rows.append([None] * 10 + ["男女計", "男", "女", "人口性比"] * 2)
+    rows.append([None] * 7 + ["時間軸コード", "時点", "年齢", *["千人", "千人", "千人", None] * 2])
+    when = [year * 1_000_000 + 1010, f"{year}年10月1日現在"]
+    total = [jinsui_pop(year, "total", s) for s in ("both", "male", "female")]
+    rows.append([*lead, *when, "総数", *total, 94.6, 8, 8, 8, 94.6])
+    for age in range(101):
+        label = "100歳以上" if age == 100 else f"{age}歳"
+        rows.append([*lead, *when, label, *_age_triple(year, age), 104.8, 8, 8, 8, 104.7])
+    rows.append([None] * 7 + [" 注)  人口性比は女性100人に対する男性の数"])
+    return rows
+
+
+def jinsui_age_books() -> dict[str, dict[str, Rows]]:
+    """key -> sheets, for the six files in ``jinsui.AGE_FILES`` (2016–2025 年)."""
+    out: dict[str, dict[str, Rows]] = {
+        "t4_2000_2020": {
+            "総人口（2000年～2015年）": [["第４表（2000年～2015年）"], ["年      齢"]],
+            "日本人人口（2000年～2015年）": [["第４表（2000年～2015年）"]],
+            JINSUI_T4_SHEET: jinsui_t4_sheet(),
+            "日本人人口（2015年～2020年）": [["第４表（2015年～2020年）"]],
+        }
+    }
+    for year in range(2021, 2025):
+        out[f"age_{year}"] = {"第１表": jinsui_db_sheet(year)}
+    out["t1_2025"] = {"第１表": jinsui_age_sheet(2025)}
+    return out
 
 
 def jinsui_books() -> dict[str, dict[str, Rows]]:
@@ -382,6 +533,11 @@ def jfx() -> SimpleNamespace:
         t5_sheet=jinsui_t5_sheet,
         age_sheet=jinsui_age_sheet,
         books=jinsui_books,
+        age_pop=jinsui_age_pop,
+        T4_SHEET=JINSUI_T4_SHEET,
+        t4_sheet=jinsui_t4_sheet,
+        db_sheet=jinsui_db_sheet,
+        age_books=jinsui_age_books,
     )
 
 
@@ -455,6 +611,108 @@ def zairyu_books() -> dict[int, dict[str, Rows]]:
     return out
 
 
+_FULLWIDTH = str.maketrans("0123456789", "０１２３４５６７８９")
+ZAIRYU_OTHER = 3  # 性別「その他」の総数（long 様式のみ）
+ZAIRYU_BANDS = [(lo, lo + 4) for lo in range(0, 80, 5)]
+
+
+def zairyu_age_counts(year: int, n: int, *, other: bool) -> dict[str, list[int]]:
+    """性別 → n 個の年齢区分の人数。全部の和は zairyu_total(year)（第 1 表の総数）。"""
+    rest = zairyu_total(year) - (ZAIRYU_OTHER if other else 0)
+    out = {"male": spread(rest // 2, n), "female": spread(rest - rest // 2, n)}
+    if other:
+        out["other"] = spread(ZAIRYU_OTHER, n)
+    return out
+
+
+def zairyu_age_wide_sheet(
+    year: int, *, blank_col: bool, unknown: bool = False, head_label: bool = True
+) -> dict[str, Rows]:
+    """2016–2021 年末の第 2 表（1 行 = 国籍・地域、列 = 総数 3 列＋各歳の男・女）。
+
+    blank_col=True は 2018 年末まで（国名が 2 列目）。unknown=True は「不詳」の列（2016・2017）。
+    head_label=False は見出しの「国籍・地域」が無い年（2019・2020）。
+    """
+    pad: list[object] = [None] if blank_col else []
+    n = 81 + (1 if unknown else 0)
+    counts = zairyu_age_counts(year, n, other=False)
+    labels = [f"{a}歳".translate(_FULLWIDTH) for a in range(80)] + ["８０歳以上"]
+    labels += ["不詳"] if unknown else []
+
+    def line(first: list[object], div: int) -> list[object]:
+        m, f = ([v // div for v in counts[s]] for s in ("male", "female"))
+        cells = [c for k in range(n) for c in (m[k], f[k])]
+        return [*first, sum(m) + sum(f), sum(m), sum(f), *cells]
+
+    title = "第２表　国籍・地域別　年齢・男女別　在留外国人"
+    rows: Rows = [[], [*pad, title], []]
+    head: list[object] = ["国籍・地域" if head_label else None, *pad, "総　　　数", None, None]
+    rows.append(head + [c for label in labels for c in (label, None)])
+    rows.append([None, *pad, None, "男", "女", *["男", "女"] * n])
+    rows.append(line(["総数", *pad], 1))
+    rows.append(line(["アジア", *pad], 2))
+    rows.append(line([None, "某国"] if blank_col else ["某国"], 3))
+    rows.append([])
+    return {f"{year % 100:02d}-12-02-1": rows}
+
+
+def zairyu_age_long_sheet(
+    year: int,
+    *,
+    fullwidth: bool = True,
+    value_head: str = "在留外国人数",
+    period: str | None = None,
+    table: int = 3,
+) -> dict[str, Rows]:
+    """2022 年末以降（1 行 = 州 × 国籍・地域 × 年齢 5 歳階級 × 性別）。
+
+    fullwidth=True は 2023 年末以降の表記（「０～４歳」「５～９歳」だけ全角、表題の「５」も全角）。
+    """
+    when = period or f"令和{year - 2018}年12月末"
+    counts = zairyu_age_counts(year, 17, other=True)
+    labels = [f"{lo}～{hi}歳" for lo, hi in ZAIRYU_BANDS] + ["80歳以上"]
+    if fullwidth:
+        labels[:2] = [label.translate(_FULLWIDTH) for label in labels[:2]]
+    five = "５" if fullwidth else "5"
+    rows: Rows = [["統計名：", "在留外国人統計"], ["統計表番号：", f"第{table}表"]]
+    rows.append(["表題：", f"国籍・地域別　年齢（{five}歳階級）・性別　在留外国人"])
+    rows.append(["時点", "州", "国籍・地域", "年齢", "性別", value_head])
+    sexes = (("男", "male"), ("女", "female"), ("その他", "other"))
+    for region, nationality, div in (
+        ("総数", "総数", 1),
+        ("アジア", "総数", 2),
+        ("アジア", "某国", 3),
+    ):
+        by_sex = {jp: [v // div for v in counts[sex]] for jp, sex in sexes}
+        for k, label in enumerate(["総数", *labels]):
+            cells = {jp: sum(v) if k == 0 else v[k - 1] for jp, v in by_sex.items()}
+            for jp in ("計", "男", "女", "その他"):
+                value = sum(cells.values()) if jp == "計" else cells[jp]
+                rows.append([when, region, nationality, label, jp, value])
+    return {f"{year % 100:02d}-12-{table:02d}m": rows}
+
+
+def zairyu_age_books() -> dict[int, dict[str, Rows]]:
+    """年 -> sheets。``zairyu.AGE_FILES`` の 10 年分を、実際の様式の切り替わりに合わせて作る。"""
+    out: dict[int, dict[str, Rows]] = {}
+    for year in range(2016, 2026):
+        if year <= 2018:
+            out[year] = zairyu_age_wide_sheet(year, blank_col=True, unknown=year <= 2017)
+        elif year <= 2021:
+            out[year] = zairyu_age_wide_sheet(year, blank_col=False, head_label=year == 2021)
+        elif year <= 2023:
+            out[year] = zairyu_age_long_sheet(
+                year,
+                fullwidth=year == 2023,
+                value_head="在留外国人",
+                period=f"{year}年12月末",
+                table=2 if year == 2022 else 3,
+            )
+        else:
+            out[year] = zairyu_age_long_sheet(year)
+    return out
+
+
 @pytest.fixture
 def zfx() -> SimpleNamespace:
     """Builders for e-Stat 在留外国人統計 第 1 表."""
@@ -463,4 +721,96 @@ def zfx() -> SimpleNamespace:
         wide_sheet=zairyu_wide_sheet,
         long_sheet=zairyu_long_sheet,
         books=zairyu_books,
+        OTHER=ZAIRYU_OTHER,
+        age_counts=zairyu_age_counts,
+        age_wide_sheet=zairyu_age_wide_sheet,
+        age_long_sheet=zairyu_age_long_sheet,
+        age_books=zairyu_age_books,
+    )
+
+
+# ---- 警察庁 組織犯罪の情勢 図表 3-10 在留資格別検挙人員（実ファイルの様式、値は合成）----------
+
+SOTAI_YEARS = tuple(range(2016, 2026))
+SOTAI_HEAD = ["H28", "H29", "H30", "R元", "R2", "R3", "R4", "R5", "R6", "R7"]
+SOTAI_NEW_FROM = 2020  # 特定技能: それより前の年は「－」
+
+
+def sotai_total(law: str, stay: str, year: int) -> int:
+    """総検挙人員のブロック。小計は foreign_sheet() の来日外国人の検挙人員（base + year）。"""
+    subtotal = (1000 if law == "penal_code" else 500) + year
+    illegal = 100 + (year - 2016)
+    return {
+        "total": subtotal,
+        "regular": subtotal - illegal,
+        "illegal": illegal,
+        "overstay": illegal - 5,
+    }[stay]
+
+
+def sotai_rows() -> list[list[str]]:
+    """令和 7 年版 図表 3-10 の CSV の行（数値はカンマ入りの文字列、未該当は「－」）。"""
+
+    def line(labels: list[str], values: list[int | None], share: str = "") -> list[str]:
+        cells = ["－" if v is None else f"{v:,}" for v in values]
+        return [*labels, *cells, "-1", "-1.00%", share]
+
+    def by_year(f: object) -> list[int | None]:
+        return [f(y) for y in SOTAI_YEARS]  # type: ignore[operator]
+
+    blank = [""] * 17
+    rows = [["図表３－10主な在留資格別検挙人員の推移", *[""] * 16], blank]
+    rows.append(["", "", "", "", *SOTAI_HEAD, "増減数", "増減率", "構成比率"])
+    both = ("penal_code", "special_law")
+    rows.append(
+        line(
+            ["総検挙人員", "", "合計", ""],
+            by_year(lambda y: sum(sotai_total(law, "total", y) for law in both)),
+            "100.00%",
+        )
+    )
+    for jp, law in (("刑法犯検挙人員", "penal_code"), ("特別法犯検挙人員", "special_law")):
+        rows.append(
+            line(["", jp, "小計", ""], by_year(lambda y, w=law: sotai_total(w, "total", y)))
+        )
+        for stay_jp, stay in (("正規滞在", "regular"), ("不法滞在", "illegal")):
+            values = by_year(lambda y, w=law, s=stay: sotai_total(w, s, y))
+            rows.append(line(["", "", stay_jp, ""], values))
+        overstay = by_year(lambda y, w=law: sotai_total(w, "overstay", y))
+        rows.append(line(["", "", "", "うち不法残留"], overstay))
+    for status, start in (("技能実習", 0), ("特定技能", SOTAI_NEW_FROM)):
+        rows.append(blank)
+
+        def v(n: int, start: int = start) -> list[int | None]:
+            return [None if y < start else n for y in SOTAI_YEARS]
+
+        rows.append(line([status, "", "合計", ""], v(110), "22.00%"))
+        rows.append(line(["", "刑法犯検挙人員", "小計", ""], v(60)))
+        rows.append(line(["", "", "正規滞在", ""], v(50)))
+        rows.append(line(["", "", "不法残留", ""], v(10)))
+        rows.append(line(["", "特別法犯検挙人員", "小計", ""], v(50)))
+        rows.append(line(["", "", "正規滞在", ""], v(20)))
+        rows.append(line(["", "", "不法残留", ""], v(30)))
+    rows.append(blank)
+    rows.append(line(["定住者", "", "合計", ""], [100] * 10, "11.50%"))
+    rows.append(line(["", "刑法犯検挙人員", "正規滞在", ""], [70] * 10))
+    rows.append(line(["", "特別法犯検挙人員", "正規滞在", ""], [30] * 10))
+    return rows
+
+
+def sotai_csv(rows: list[list[str]] | None = None) -> bytes:
+    buf = io.StringIO()
+    csv.writer(buf, lineterminator="\r\n").writerows(sotai_rows() if rows is None else rows)
+    return buf.getvalue().encode("cp932")
+
+
+@pytest.fixture
+def sfx() -> SimpleNamespace:
+    """Builders for 警察庁 組織犯罪の情勢 図表 3-10."""
+    return SimpleNamespace(
+        YEARS=SOTAI_YEARS,
+        total=sotai_total,
+        rows=sotai_rows,
+        csv=sotai_csv,
+        NEW_FROM=SOTAI_NEW_FROM,
     )
