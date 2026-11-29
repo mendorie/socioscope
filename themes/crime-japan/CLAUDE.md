@@ -1,6 +1,6 @@
 # themes/crime-japan
 設計（問い・事前登録仮説 H1〜H6・用語と区分・判定基準）: `design/themes/crime-japan.md`。規約: root `CLAUDE.md`、`.claude/rules/themes.md`。
-データソースの調査記録: `design/data-sources.md`（候補表の crime-japan 行。採用時に「採用ソースの記録」へ節を足す）。採用済み（2026-11-29）: 警察庁 犯罪統計書、法務省 犯罪白書 資料 1-1・1-2、e-Stat 人口推計（全国の総人口・日本人人口）。
+データソースの調査記録: `design/data-sources.md`（候補表の crime-japan 行。採用時に「採用ソースの記録」へ節を足す）。採用済み（2026-11-29）: 警察庁 犯罪統計書、法務省 犯罪白書 資料 1-1・1-2、e-Stat 人口推計（全国の総人口・日本人人口）、e-Stat 在留外国人統計（各年末の全国総数）。
 
 ## 構成
 ```
@@ -15,10 +15,13 @@ src/theme_crime_japan/
                 （1995 年以前だけ。`KNOWN_TOTAL_DIFFS` = 2 表の既知の食い違い）
   jinsui.py     e-Stat 人口推計（総人口・日本人人口、各年 10 月 1 日現在）の純粋変換。`FILES`（4 表、様式 3 種）、`parse`
                 （検算つき）、`build_panel_rows`（重複年が一致しなければ止まる）
-  <source>.py   （予定）警察白書 図表 / estat.py 犯罪統計 CSV・在留外国人統計 /
+  zairyu.py     e-Stat 在留外国人統計 第 1 表（各年末の在留外国人数、全国総数）の純粋変換。`FILES`（14 年、様式は wide / long）、
+                `parse`（総数 = 7 地域の小計の和）、`build_panel_rows`（年が欠けると止まる）
+  <source>.py   （予定）警察白書 図表 / estat.py 犯罪統計 CSV /
                 survey.py 治安に関する世論調査・アンケート / standardize.py 間接標準化の純粋関数
   analysis/     report 用スクリプト（決定的、1 report 1 ファイル）: a20261129_r1_trend.py（H1・H2 の判定、
-                頑健性、1946–2025 の長期推移、図 3 枚。純粋関数は tests/test_analysis_r1.py）
+                頑健性、1946–2025 の長期推移、図 3 枚。純粋関数は tests/test_analysis_r1.py）、
+                a20261129_r2_foreign.py（H3 の判定、併記 1・2、探索的な件数版・特別法犯、図 3 枚。R1 の比・図の関数を import。純粋関数は tests/test_analysis_r2.py）
 queries/        DuckDB 用 SQL（? バインド）
 reports/        <yyyy-mm-dd>-<slug>.md ＋ figures/
 tests/          conftest.py（実ファイルの様式を縮約したシートをテスト内で組み立てる。値は合成）＋ Fake による状態テスト
@@ -27,11 +30,12 @@ tests/          conftest.py（実ファイルの様式を縮約したシート�
 ## テーブル
 | name | 粒度 | 列 |
 |---|---|---|
-| `marts/crime_japan_panel` | iso3×year×unit×category×group×metric×source（long） | iso3, year, unit（national / pref:<2 桁コード>）, category（penal_code / juyo / kyoaku / theft / other_penal / special_law / all）, group（total / japanese / foreign_rainichi / foreign_other / foreign_resident）, metric（recognized_cases / cleared_cases / arrested_persons / population / share_pct）, value, source。source は `npa_hanzai_tokei`（全国 1996–2025、外国人 1996–2025、都道府県別 2005 と 2011–2025。**都道府県別 2006–2010 は無い**: 平成 18〜22 年版は URL 未確定）と、全国 1946–1995 年の `moj_hakusho`（1966–1995）／`moj_hakusho_def1965`（1956–1965）／`moj_hakusho_def1955`（1946–1955）。人口は `estat_jinsui`: category = all / metric = population、group = total（1946–2025 年）・japanese（1950–2025 年）、単位は人。other_penal = 刑法犯総数 − 重要犯罪。外国人は category = penal_code / special_law × group = foreign_rainichi / foreign_other。行が 0 のときは書かない |
+| `marts/crime_japan_panel` | iso3×year×unit×category×group×metric×source（long） | iso3, year, unit（national / pref:<2 桁コード>）, category（penal_code / juyo / kyoaku / theft / other_penal / special_law / all）, group（total / japanese / foreign_rainichi / foreign_other / foreign_resident）, metric（recognized_cases / cleared_cases / arrested_persons / population / share_pct）, value, source。source は `npa_hanzai_tokei`（全国 1996–2025、外国人 1996–2025、都道府県別 2005 と 2011–2025。**都道府県別 2006–2010 は無い**: 平成 18〜22 年版は URL 未確定）と、全国 1946–1995 年の `moj_hakusho`（1966–1995）／`moj_hakusho_def1965`（1956–1965）／`moj_hakusho_def1955`（1946–1955）。人口は `estat_jinsui`: category = all / metric = population、group = total（1946–2025 年）・japanese（1950–2025 年）、単位は人。在留外国人数は `estat_zairyu`: 同じ category / metric で group = foreign_resident（2012–2025 年、各年 12 月末）。other_penal = 刑法犯総数 − 重要犯罪。外国人は category = penal_code / special_law × group = foreign_rainichi / foreign_other。行が 0 のときは書かない |
 | `staged/npa/hanzai_tokei_offenses` | year×unit×crime_code×edition | iso3, year, unit, crime_code（表 3 のシート名: 刑法犯総数 / 重要犯罪 / A / A-a …）, crime_label, recognized_cases, cleared_cases, clearance_rate_pct（全国行のみ）, arrested_persons, arrested_female, arrested_juvenile, arrested_juvenile_female, edition, table_no, source。年版ごとに重複年を持つ（mart で最新年版を採る）。「･･･」「・・・」「…」「-」と `KNOWN_DEFECTS` のセルは NULL。細目の crime_code は年版でずれうるので、年版をまたぐ集計は crime_label を確認する |
 | `staged/moj/hakusho_totals` | year | iso3, year, recognized_cases, cleared_cases, arrested_persons, arrested_male, arrested_female, recognized_cases_incl_traffic, cleared_cases_incl_traffic, arrested_persons_incl_traffic（「総数（参考値）」= 交通関係を含む）, population_thousand, includes_under14, excludes_gyoka, edition, table_no, source。1946–2024 年の 79 行 |
 | `staged/moj/hakusho_offenses` | year×crime_label | iso3, year, crime_label（資料 1-2 の列名: 刑法犯 / 殺人 / 強盗 / 強盗_強盗致死 / 窃盗 …の 35）, recognized_cases, cleared_cases, arrested_persons, edition, table_no, source。「…」は NULL。罪名の列を合計しても刑法犯にはならない |
 | `staged/estat/jinsui_national` | year×group×sex×file | iso3, year, group（total / japanese）, sex（both / male / female）, population_thousand（千人。推計のない年は NULL）, excludes_okinawa（1945–1971 年）, file, source。1920–2025 年。重複年（2000・2020）は両方のファイルの行を持つ |
+| `staged/estat/zairyu_national` | year | iso3, year, as_of（`<年>-12-31`）, foreign_residents（中長期在留者＋特別永住者。短期滞在者を含まない）, file, source。2012–2025 年 |
 | `staged/npa/hanzai_tokei_foreign` | year×law_category×group×edition | iso3, year, law_category（penal_code / special_law）, group（total / foreign_rainichi / foreign_other）, cleared_cases, arrested_persons, edition, table_no, source |
 
 ## テーマ固有の規約

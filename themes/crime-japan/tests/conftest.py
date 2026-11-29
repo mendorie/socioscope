@@ -383,3 +383,84 @@ def jfx() -> SimpleNamespace:
         age_sheet=jinsui_age_sheet,
         books=jinsui_books,
     )
+
+
+# ---- e-Stat 在留外国人統計 第 1 表（実ファイルの様式、値は合成）-----------------------------
+
+ZAIRYU_REGIONS_WIDE = ("アジア", "ヨーロッパ", "アフリカ", "北米", "南米", "オセアニア", "無国籍")
+ZAIRYU_REGIONS_LONG = ("アジア", "ヨーロッパ", "アフリカ", "北アメリカ", "南アメリカ", "オセアニア")
+ZAIRYU_REGIONS_LONG += ("無国籍",)
+
+
+def zairyu_total(year: int) -> int:
+    return 7 * (1_000 + year)  # 7 地域に (1000 + year) ずつ
+
+
+def zairyu_wide_sheet(year: int, *, blank_col: bool) -> dict[str, Rows]:
+    """2012–2021 年末の様式。blank_col=True は 2012–2018（国名が 2 列目、総数が 3 列目）。"""
+    pad: list[object] = [None] if blank_col else []
+    each = 1_000 + year
+    rows: Rows = [[], ["第１表　国籍・地域別　在留資格（在留目的）別　在留外国人"], []]
+    rows.append(["国籍・地域", *pad, "総　　　数", "教　　　授", "芸　　　術"])
+    rows += [[], []]
+    rows.append(["総　　数", *pad, 7 * each, 70, 7])
+    for region in ZAIRYU_REGIONS_WIDE:
+        rows.append([f"{region[0]}  {region[1:]}", *pad, each, 10, 1])
+        if region != "無国籍":
+            country: list[object] = [None, "某国"] if blank_col else ["某国"]
+            rows.append([*country, each, 10, 1])
+    return {f"{year % 100:02d}-12-01-1": rows}
+
+
+def zairyu_long_sheet(
+    year: int, *, purpose_col: bool = False, period: str | None = None, mislabel: str | None = None
+) -> dict[str, Rows]:
+    """2022 年末以降の様式（1 行 = 州 × 国籍 × 在留資格）。purpose_col=True は 2022 年末の 6 列。
+
+    mislabel: その州の小計行の「国籍・地域」が「総数」でなく州名になっている（2023 年末の
+    オセアニア）。
+    """
+    each = 1_000 + year
+    when = period or f"令和{year - 2018}年12月末"
+    extra: list[object] = ["計"] if purpose_col else []
+    head = ["時点", "州", "国籍・地域", "在留資格"] + (["在留目的"] if purpose_col else [])
+    rows: Rows = [["統計名：", "在留外国人統計"], ["統計表番号：", "第1表"]]
+    rows.append(["表題：", "国籍・地域別　在留資格別　在留外国人"])
+    rows.append([*head, "在留外国人数"])
+    rows.append([when, "総数", "総数", "総数", *extra, 7 * each])
+    rows.append([when, "総数", "総数", "教授", *extra, 70])
+    for region in ZAIRYU_REGIONS_LONG:
+        nationality = region if region == mislabel else "総数"
+        rows.append([when, region, nationality, "総数", *extra, each])
+        rows.append([when, region, nationality, "教授", *extra, 10])
+        if region != "無国籍":
+            rows.append([when, region, "某国", "総数", *extra, each])
+            if purpose_col:
+                rows.append([when, region, "某国", "特定活動", "ワーキング・ホリデー", 3])
+    return {f"{year % 100:02d}-12-01m": rows}
+
+
+def zairyu_books() -> dict[int, dict[str, Rows]]:
+    """年 -> sheets。``zairyu.FILES`` の 14 年分を、実際の様式の切り替わりに合わせて作る。"""
+    out: dict[int, dict[str, Rows]] = {}
+    for year in range(2012, 2026):
+        if year <= 2018:
+            out[year] = zairyu_wide_sheet(year, blank_col=True)
+        elif year <= 2021:
+            out[year] = zairyu_wide_sheet(year, blank_col=False)
+        elif year == 2022:
+            out[year] = zairyu_long_sheet(year, purpose_col=True, period="2022年12月末")
+        else:
+            out[year] = zairyu_long_sheet(year, mislabel="オセアニア" if year == 2023 else None)
+    return out
+
+
+@pytest.fixture
+def zfx() -> SimpleNamespace:
+    """Builders for e-Stat 在留外国人統計 第 1 表."""
+    return SimpleNamespace(
+        total=zairyu_total,
+        wide_sheet=zairyu_wide_sheet,
+        long_sheet=zairyu_long_sheet,
+        books=zairyu_books,
+    )

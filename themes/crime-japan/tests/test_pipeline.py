@@ -4,7 +4,7 @@ import pytest
 
 from socioscope_core.core.pipeline import Context, Stage
 from socioscope_core.testing.fakes import FakeFetcher, InMemoryRawStore, InMemoryTableStore
-from theme_crime_japan import jinsui, moj, npa
+from theme_crime_japan import jinsui, moj, npa, zairyu
 from theme_crime_japan.pipeline import (
     FOREIGN_TABLE,
     JINSUI_TABLE,
@@ -14,6 +14,7 @@ from theme_crime_japan.pipeline import (
     PANEL_COLUMNS,
     PANEL_TABLE,
     THEME,
+    ZAIRYU_TABLE,
     build_panel,
 )
 from theme_crime_japan.wiring import PIPELINE
@@ -65,7 +66,8 @@ def others() -> list[str]:
     """Raw names of every file the fake fetcher does not serve (all but 警察庁 R07)."""
     names = [npa.raw_name(e, k) for e in npa.EDITIONS if e != "R07" for k in npa.keys(e)]
     names += [moj.raw_name(k) for k in moj.tables()]
-    return sorted(names + [jinsui.raw_name(k) for k in jinsui.tables()])
+    names += [jinsui.raw_name(k) for k in jinsui.tables()]
+    return sorted(names + [zairyu.raw_name(y) for y in zairyu.years()])
 
 
 def test_fetch_does_not_download_a_workbook_that_is_already_in_raw(fx: SimpleNamespace) -> None:
@@ -498,3 +500,102 @@ def test_mart_reports_population_files_that_disagree(
 
     assert result.written == ()
     assert any(s.startswith("estat_jinsui: check failed") for s in result.skipped)
+
+
+# ---- estat_zairyu: e-Stat 在留外国人統計 第 1 表（各年末の在留外国人数）-----------------------
+
+
+def zairyu_ctx(fx: SimpleNamespace, zfx: SimpleNamespace, **extra: bytes) -> Context:
+    responses = {zairyu.url(y): fx.xlsx_bytes(sheets) for y, sheets in zfx.books().items()}
+    responses.update(extra)
+    return Context(
+        fetcher=FakeFetcher(responses),
+        raw=InMemoryRawStore(),
+        tables=InMemoryTableStore(),
+        sources=frozenset({zairyu.SOURCE}),
+    )
+
+
+def test_fetch_stores_the_foreign_resident_files_once(
+    fx: SimpleNamespace, zfx: SimpleNamespace
+) -> None:
+    ctx = zairyu_ctx(fx, zfx)
+
+    result = PIPELINE.run(Stage.FETCH, ctx)
+    again = PIPELINE.run(Stage.FETCH, ctx)
+
+    assert result.written == tuple(
+        f"crime-japan/estat_zairyu/{zairyu.raw_name(y)}" for y in zairyu.years()
+    )
+    assert result.skipped == () and again.written == ()
+    assert len(ctx.fetcher.requested) == 14
+    assert {r.license for r in ctx.raw.records()} == {zairyu.LICENSE}
+
+
+def test_fetch_does_not_store_a_foreign_resident_payload_that_is_not_xlsx(
+    fx: SimpleNamespace, zfx: SimpleNamespace
+) -> None:
+    ctx = zairyu_ctx(fx, zfx, **{zairyu.url(2020): b"<html>error</html>"})
+
+    result = PIPELINE.run(Stage.FETCH, ctx)
+
+    assert any(s.startswith("zairyu_2020_12.xlsx: non-xlsx payload") for s in result.skipped)
+    assert len(ctx.raw.records()) == 13
+
+
+def test_stage_writes_one_row_per_year_end(fx: SimpleNamespace, zfx: SimpleNamespace) -> None:
+    ctx = zairyu_ctx(fx, zfx)
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == (ZAIRYU_TABLE,) and result.skipped == ()
+    assert ZAIRYU_TABLE == "staged/estat/zairyu_national"
+    rows = ctx.tables.read_table(ZAIRYU_TABLE)
+    assert [r["year"] for r in rows] == list(range(2012, 2026))
+    assert tuple(rows[0]) == zairyu.COLUMNS
+
+
+def test_stage_reports_a_foreign_resident_file_it_cannot_read(
+    fx: SimpleNamespace, zfx: SimpleNamespace
+) -> None:
+    wrong = fx.xlsx_bytes(zfx.books()[2019])
+    ctx = zairyu_ctx(fx, zfx, **{zairyu.url(2020): wrong})
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert any(s.startswith("zairyu_2020_12.xlsx: layout not recognised") for s in result.skipped)
+    assert 2020 not in [r["year"] for r in ctx.tables.read_table(ZAIRYU_TABLE)]
+
+
+def test_mart_adds_the_foreign_residents_to_the_panel(
+    fx: SimpleNamespace, zfx: SimpleNamespace
+) -> None:
+    ctx = zairyu_ctx(fx, zfx)
+    for stage in (Stage.FETCH, Stage.STAGE):
+        PIPELINE.run(stage, ctx)
+
+    result = PIPELINE.run(Stage.MART, ctx)
+
+    assert result.written == (PANEL_TABLE,) and result.skipped == ()
+    panel = ctx.tables.read_table(PANEL_TABLE)
+    assert len(panel) == 14
+    assert {(r["group"], r["metric"], r["source"]) for r in panel} == {
+        ("foreign_resident", "population", "estat_zairyu")
+    }
+    assert panel == build_panel(panel)
+
+
+def test_mart_adds_no_foreign_residents_when_a_year_is_missing(
+    fx: SimpleNamespace, zfx: SimpleNamespace
+) -> None:
+    # 年の欠けた分母で 2012 → 最新年の比（H3）を出さない
+    ctx = zairyu_ctx(fx, zfx, **{zairyu.url(2020): fx.xlsx_bytes(zfx.books()[2019])})
+    for stage in (Stage.FETCH, Stage.STAGE):
+        PIPELINE.run(stage, ctx)
+
+    result = PIPELINE.run(Stage.MART, ctx)
+
+    assert result.written == ()
+    assert any(s.startswith("estat_zairyu: check failed") for s in result.skipped)

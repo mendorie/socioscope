@@ -8,7 +8,7 @@ run. Sources are adopted one by one after `/new-source` checks licence and table
 
 from socioscope_core.core.pipeline import Context, Stage, StageResult
 from socioscope_core.ports.fetcher import FetchError
-from theme_crime_japan import jinsui, moj, npa
+from theme_crime_japan import jinsui, moj, npa, zairyu
 
 THEME = "crime-japan"
 PANEL_TABLE = "marts/crime_japan_panel"
@@ -50,6 +50,7 @@ def fetch(ctx: Context) -> StageResult:
     written, skipped, notes = _fetch_npa(ctx, written, skipped, notes)
     written, skipped, notes = _fetch_moj(ctx, written, skipped, notes)
     written, skipped, notes = _fetch_jinsui(ctx, written, skipped, notes)
+    written, skipped, notes = _fetch_zairyu(ctx, written, skipped, notes)
     return StageResult(
         stage=Stage.FETCH, written=tuple(written), skipped=tuple(skipped), notes=tuple(notes)
     )
@@ -61,6 +62,7 @@ def stage(ctx: Context) -> StageResult:
     written, skipped = _stage_npa(ctx, written, skipped)
     written, skipped = _stage_moj(ctx, written, skipped)
     written, skipped = _stage_jinsui(ctx, written, skipped)
+    written, skipped = _stage_zairyu(ctx, written, skipped)
     return StageResult(stage=Stage.STAGE, written=tuple(written), skipped=tuple(skipped))
 
 
@@ -74,6 +76,7 @@ def mart(ctx: Context) -> StageResult:
     rows, skipped, notes = _mart_npa(ctx, rows, skipped, notes)
     rows, skipped, notes = _mart_moj(ctx, rows, skipped, notes)
     rows, skipped, notes = _mart_jinsui(ctx, rows, skipped, notes)
+    rows, skipped, notes = _mart_zairyu(ctx, rows, skipped, notes)
     if rows:
         ctx.tables.write_table(PANEL_TABLE, build_panel(rows))
         written.append(PANEL_TABLE)
@@ -321,5 +324,82 @@ def _mart_jinsui(
         new_rows, new_notes = jinsui.build_panel_rows(ctx.tables.read_table(JINSUI_TABLE))
     except ValueError as e:
         skipped.append(f"{jinsui.SOURCE}: check failed, no rows added ({e})")
+        return rows, skipped, notes
+    return rows + new_rows, skipped, notes + new_notes
+
+
+# ---- estat_zairyu: e-Stat 在留外国人統計 第 1 表（各年末の在留外国人数）-----------------------
+
+ZAIRYU_TABLE = "staged/estat/zairyu_national"
+
+
+def _fetch_zairyu(
+    ctx: Context, written: list[str], skipped: list[str], notes: list[str]
+) -> tuple[list[str], list[str], list[str]]:
+    if not ctx.wants(zairyu.SOURCE):
+        return written, skipped, notes
+    kept: list[str] = []
+    for year in zairyu.years():
+        url, name = zairyu.url(year), zairyu.raw_name(year)
+        if ctx.raw.get(theme=THEME, source=zairyu.SOURCE, name=name) is not None:
+            # A year-end table is published once: one download, not one per run.
+            kept.append(name)
+            continue
+        try:
+            payload = ctx.fetcher.fetch(url)
+        except FetchError as e:
+            skipped.append(f"{name}: {e}")
+            continue
+        if not payload.startswith(_XLSX_MAGIC):
+            skipped.append(f"{name}: non-xlsx payload")
+            continue
+        rec = ctx.raw.put(
+            theme=THEME,
+            source=zairyu.SOURCE,
+            name=name,
+            url=url,
+            license=zairyu.LICENSE,
+            payload=payload,
+        )
+        written.append(rec.relative_path)
+    if kept:
+        notes.append(f"zairyu: {len(kept)} already in raw, not fetched again")
+    return written, skipped, notes
+
+
+def _stage_zairyu(
+    ctx: Context, written: list[str], skipped: list[str]
+) -> tuple[list[str], list[str]]:
+    if not ctx.wants(zairyu.SOURCE):
+        return written, skipped
+    rows: list[dict[str, object]] = []
+    for year in zairyu.years():
+        name = zairyu.raw_name(year)
+        payload = ctx.raw.get(theme=THEME, source=zairyu.SOURCE, name=name)
+        if payload is None:
+            skipped.append(f"{name}: raw missing (run fetch)")
+            continue
+        try:
+            rows.append(zairyu.parse(year, npa.workbook_sheets(payload, "xlsx")))
+        except ValueError as e:
+            skipped.append(f"{name}: layout not recognised ({e})")
+    if rows:
+        ctx.tables.write_table(ZAIRYU_TABLE, rows)
+        written.append(ZAIRYU_TABLE)
+    return written, skipped
+
+
+def _mart_zairyu(
+    ctx: Context, rows: list[dict[str, object]], skipped: list[str], notes: list[str]
+) -> tuple[list[dict[str, object]], list[str], list[str]]:
+    if not ctx.wants(zairyu.SOURCE):
+        return rows, skipped, notes
+    if ZAIRYU_TABLE not in ctx.tables.list_tables():
+        skipped.append(f"{ZAIRYU_TABLE}: staged missing (run stage)")
+        return rows, skipped, notes
+    try:
+        new_rows, new_notes = zairyu.build_panel_rows(ctx.tables.read_table(ZAIRYU_TABLE))
+    except ValueError as e:
+        skipped.append(f"{zairyu.SOURCE}: check failed, no rows added ({e})")
         return rows, skipped, notes
     return rows + new_rows, skipped, notes + new_notes

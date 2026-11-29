@@ -1,5 +1,5 @@
 # R1 刑法犯 認知件数の推移と罪種別の推移（2026-11-29）
-crime_japan_panel 12876 rows, hanzai_tokei_offenses 87267 rows
+crime_japan_panel 12890 rows, hanzai_tokei_offenses 87267 rows
 
 ## データの範囲（全国、group = total、認知件数）
 | source | 年 | 年数 | category |
