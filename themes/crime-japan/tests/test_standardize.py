@@ -17,6 +17,7 @@ from theme_crime_japan.standardize import (
     judge_b,
     level_label,
     proportional_allocation,
+    single_age_bins,
     sir,
 )
 
@@ -263,3 +264,60 @@ def test_extreme_allocations_bound_every_feasible_allocation() -> None:
 def test_extreme_allocations_stop_when_total_exceeds_all_arrests() -> None:
     with pytest.raises(ValueError, match="exceeds"):
         extreme_allocations(_flat(1.0), _flat(10.0), _flat(1.0), 15.0)
+
+
+# ---- single-age rows from the status table (R3b) -------------------------------------------------
+
+
+def test_single_age_bins_fill_missing_ages_with_zero_and_keep_80_plus_open() -> None:
+    rows = [(14, False, False, "male", 3), (80, True, False, "female", 2)]
+    bins = single_age_bins(rows)
+    assert len(bins) == 2 * 81  # 0..79 + 80+ for each sex
+    assert (14, 14, "male", 3.0) in bins
+    assert (15, 15, "male", 0.0) in bins
+    assert (80, None, "female", 2.0) in bins
+    assert (80, None, "male", 0.0) in bins
+    out, excluded = aggregate_residents(bins, share14=0.0)
+    assert out[("14-19", "male")] == 3.0
+    assert out[("60+", "female")] == 2.0
+    assert excluded == {"unknown_age": 0, "other_sex": 0}
+
+
+def test_single_age_bins_fold_ages_80_and_over_into_the_open_bin() -> None:
+    rows = [
+        (80, False, False, "male", 1),
+        (99, False, False, "male", 2),
+        (118, False, False, "male", 4),
+    ]
+    bins = single_age_bins(rows)
+    assert (80, None, "male", 7.0) in bins
+    assert not [b for b in bins if b[0] > 80]
+
+
+def test_single_age_bins_sum_duplicates_and_pass_other_sex_and_unknown_age_through() -> None:
+    rows = [
+        (20, False, False, "male", 1),
+        (20, False, False, "male", 2),  # 別の在留資格の同じ年齢
+        (None, False, True, "male", 5),
+        (30, False, False, "other", 4),
+        (None, False, True, "other", 1),
+    ]
+    bins = single_age_bins(rows)
+    assert (20, 20, "male", 3.0) in bins
+    out, excluded = aggregate_residents(bins, share14=0.2)
+    assert out[("20-24", "male")] == 3.0
+    assert excluded == {"unknown_age": 5.0, "other_sex": 5.0}
+    assert sum(b[3] for b in bins) == 13.0
+
+
+def test_single_age_bins_stop_on_an_open_bin_other_than_80_or_mixed_upper_ends() -> None:
+    with pytest.raises(ValueError, match="open"):
+        single_age_bins([(75, True, False, "male", 1)])
+    with pytest.raises(ValueError, match="open"):
+        single_age_bins([(80, True, False, "male", 1), (81, False, False, "female", 1)])
+    with pytest.raises(ValueError, match="age"):
+        single_age_bins([(-1, False, False, "male", 1)])
+    with pytest.raises(ValueError, match="age"):
+        single_age_bins([(None, False, False, "male", 1)])
+    with pytest.raises(ValueError, match="sex"):
+        single_age_bins([(20, False, False, "x", 1)])

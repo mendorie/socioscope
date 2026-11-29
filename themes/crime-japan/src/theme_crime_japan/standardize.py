@@ -7,6 +7,8 @@
   標準化検挙比 SIR = 実際の検挙人員 ÷ E。
 - 在留外国人の 5 歳階級（2022 年末以降）では、14 歳 = 10–14 歳階級 × `share14`（主仕様 1/5）。
   各歳の年は 14 歳の実数を使い、`share14` は効かない。性別「その他」と年齢不詳は数えずに人数を返す。
+- R3b: 在留外国人統計テーブルデータの各歳の行は `single_age_bins` で
+  `aggregate_residents` の入力にする。
 - 判定: (a) 未調整の比 > 1 で整合。(b) 1 − SIR / 未調整の比 >= 0.20 で整合、それ未満は不支持。
   SIR の水準は 0.8 以上 1.25 以下で「同程度」、> 1.25「調整後も高い」、< 0.8「調整後は低い」。
   比較の前に小数 9 桁で丸める（R1 と同じ）。
@@ -326,3 +328,56 @@ def extreme_allocations(
         return x
 
     return fill(order), fill(list(reversed(order)))
+
+
+# ---- single-age rows of the status × sex × age table (R3b) --------------------------------------
+
+OPEN_AGE = 80  # 在留外国人統計テーブルデータの上端「80歳以上」
+
+
+def single_age_bins(
+    rows: Iterable[tuple[int | None, bool, bool, str, float]],
+) -> list[tuple[int | None, int | None, str, float]]:
+    """テーブルデータの (age, age_open, age_unknown, sex, 人数) → `aggregate_residents` の入力。
+
+    - 男女それぞれ 0〜79 歳の各歳と「80 歳以上」(80, None) を 1 行ずつ返す（行の無い年齢は 0 人）。
+      同じ年齢の行（別の在留資格など）は足す。
+    - age >= 80 の各歳（2019 年末は 0〜118 歳）は「80 歳以上」に足す。age_open は age = 80 の
+      ときだけ許し、同じ入力に age_open と 81 歳以上の各歳が混ざれば止まる
+      （上端の扱いが 2 通りになるため）。
+    - 年齢不詳（age_unknown）は (None, None, sex, n)、性別 other はそのまま渡す
+      （`aggregate_residents` が数えずに人数を返す）。
+    """
+    by: dict[tuple[str, int], float] = {}
+    passthrough: list[tuple[int | None, int | None, str, float]] = []
+    has_open = has_above = False
+    for age, age_open, age_unknown, sex, n in rows:
+        if sex not in (*SEXES, "other"):
+            msg = f"unknown sex: {sex}"
+            raise ValueError(msg)
+        if age_unknown:
+            passthrough.append((None, None, sex, float(n)))
+            continue
+        if age is None or age < 0:
+            msg = f"bad age: {age}"
+            raise ValueError(msg)
+        if age_open:
+            if age != OPEN_AGE:
+                msg = f"open bin must start at {OPEN_AGE}: {age}"
+                raise ValueError(msg)
+            has_open = True
+        elif age > OPEN_AGE:
+            has_above = True
+        if has_open and has_above:
+            msg = f"open bin {OPEN_AGE}+ and single ages above {OPEN_AGE} are mixed"
+            raise ValueError(msg)
+        if sex == "other":
+            passthrough.append((age, age, sex, float(n)))
+            continue
+        key = (sex, min(age, OPEN_AGE))
+        by[key] = by.get(key, 0.0) + float(n)
+    out: list[tuple[int | None, int | None, str, float]] = []
+    for sex in SEXES:
+        out += [(a, a, sex, by.get((sex, a), 0.0)) for a in range(OPEN_AGE)]
+        out.append((OPEN_AGE, None, sex, by.get((sex, OPEN_AGE), 0.0)))
+    return out + passthrough
