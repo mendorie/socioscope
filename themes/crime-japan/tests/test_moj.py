@@ -221,15 +221,13 @@ def test_panel_rows_carry_the_definition_regime_in_the_source(mfx: SimpleNamespa
     assert sources(1966) == sources(1995) == {"moj_hakusho"}
 
 
-def test_panel_rows_carry_the_population_of_every_year(mfx: SimpleNamespace) -> None:
+def test_panel_rows_leave_the_population_to_the_population_estimates(
+    mfx: SimpleNamespace,
+) -> None:
+    # 分母は e-Stat 人口推計を正とする。白書の総人口（同じ系列の再収録）は staged にだけ残す
     rows, _ = moj.build_panel_rows(*staged(mfx))
-    pop = [r for r in rows if r["metric"] == "population"]
 
-    assert [r["year"] for r in pop] == list(range(1954, 1999))
-    assert {(r["category"], r["group"], r["source"]) for r in pop} == {
-        ("all", "total", "moj_hakusho")
-    }
-    assert pop[0]["value"] == 81_954_500  # 81,954.5 千人
+    assert "population" not in {r["metric"] for r in rows}
 
 
 def test_panel_rows_stop_when_the_two_tables_disagree_on_the_total(mfx: SimpleNamespace) -> None:
@@ -270,7 +268,7 @@ def test_panel_rows_report_the_known_one_case_difference_of_2008() -> None:
 
     rows, notes = moj.build_panel_rows(totals, offenses)
 
-    assert [r["metric"] for r in rows] == ["population"]  # 2008 年は警察庁系列の範囲
+    assert rows == []  # 2008 年は警察庁系列の範囲
     assert len(notes) == 1 and "2008" in notes[0] and "資料 1-1" in notes[0]
 
 

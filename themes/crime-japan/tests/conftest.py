@@ -258,3 +258,128 @@ def mfx() -> SimpleNamespace:
         offense_sheet=moj_offense_sheet,
         offense_sheets=moj_offense_sheets,
     )
+
+
+# ---- e-Stat 人口推計（実ファイルの様式、値は合成）-------------------------------------------
+
+JINSUI_NOTE_OKINAWA = "*　昭和20年～46年は沖縄県を含まない。"
+
+
+def jinsui_pop(year: int, group: str = "total", sex: str = "both") -> int:
+    both = 100_000 + 10 * year - (1_000 if group == "japanese" else 0)
+    return {"both": both, "male": both // 2, "female": both - both // 2}[sex]
+
+
+def jinsui_t1_sheet(
+    years: range, *, era: bool = True, japanese_from: int = 0, okinawa: bool = False
+) -> Rows:
+    """長期時系列 第 1 表。era=True は和暦の列つき（年は 2 列目）、False は年が 1 列目。"""
+    lead: list[object] = [None, None, None] if era else [None, None]
+    rows: Rows = [["第１表   男女別人口 (各年10月1日現在) - 総人口,日本人人口"], [], ["Table 1."]]
+    rows += [[], ["(単位　千人)"], []]
+    rows.append([*lead, "総　人　口        Total population", None, None, "日本人人口       Japan"])
+    rows.append(["　年　　次　　", *lead[1:], "男女計", "男", "女", "男女計", "男", "女"])
+    rows.append(
+        ["Year ", *lead[1:], "Both sexes", "Male", "Female", "Both sexes", "Male", "Female"]
+    )
+    rows.append([])
+    for y in years:
+        head: list[object] = ["　　◯年", y, "1)" if y % 5 == 0 else None] if era else [y, None]
+        total = [jinsui_pop(y, "total", s) for s in ("both", "male", "female")]
+        if y < japanese_from:
+            japanese: list[object] = ["          －"] * 3
+        else:
+            japanese = [jinsui_pop(y, "japanese", s) for s in ("both", "male", "female")]
+        rows.append([*head, *total, *japanese])
+    rows += [[], [], ["*　補間補正人口である。"]]
+    if okinawa:
+        rows.append([JINSUI_NOTE_OKINAWA])
+    rows.append(["注  1） 国勢調査による人口"])
+    return rows
+
+
+def jinsui_t5_sheet(years: range) -> Rows:
+    """各年版 第 5 表（都道府県、男女別人口）。全国と 1 県だけ。"""
+    rows: Rows = [
+        [],
+        [],
+        [],
+        [None] * 7 + ["統計名：", "人口推計"],
+        [None] * 7 + ["統計表番号：", "第５表"],
+    ]
+    rows.append([None] * 7 + ["表題：", "都道府県 、男女別人口（各年10月１日現在）"])
+    head = ["人口区分", "性別", "都道府県コード", "地域", "区分", "単位"]
+    rows.append([None] * 7 + head + [f"{y}年" for y in years])
+    for jp, group in (("総人口", "total"), ("日本人人口", "japanese")):
+        for sex_jp, sex in (("男女計", "both"), ("男", "male"), ("女", "female")):
+            for code, area, div in (("00000", "全国", 1), ("01000", "北海道　　　　", 20)):
+                values = [jinsui_pop(y, group, sex) // div for y in years]
+                rows.append(
+                    ["00500", " ", "01 ", "01", None, None, None, jp, sex_jp, code, area]
+                    + ["人口", "千人", *values]
+                )
+    rows.append([None] * 7 + ["注）2020年10月1日現在は総務省統計局「国勢調査」"])
+    return rows
+
+
+def jinsui_age_sheet(year: int) -> Rows:
+    """各年版 第 1 表（年齢各歳、男女別人口）。総数の行と 0 歳の行だけ。"""
+    pad: list[object] = [None] * 9
+    rows: Rows = [[], [], []]
+    rows.append(
+        [None] * 14
+        + [
+            "第１表   年  齢  （各  歳）、男  女  別  人  口",
+            f"－総人口、日本人人口、外国人人口（{year}年10月１日現在）",
+        ]
+    )
+    rows += [[], [], [], [None] * 7 + ["（単位  千人）"], [], []]
+    rows.append(
+        [
+            *pad,
+            "        総  人  口   Total population",
+            None,
+            None,
+            "    日 本 人 人 口   Japanese population",
+            None,
+            None,
+            "    外 国 人 人 口   Foreign population",
+        ]
+    )
+    rows += [[], [None] * 7 + ["年      齢"]]
+    rows.append([*pad, *["男 女 計", "男", "女"] * 3])
+    rows += [[], [], [], []]
+    t = [jinsui_pop(year, "total", s) for s in ("both", "male", "female")]
+    j = [jinsui_pop(year, "japanese", s) for s in ("both", "male", "female")]
+    f = [a - b for a, b in zip(t, j, strict=True)]
+    rows.append(["00100", " ", " ", "01", None, None, None, "総     数", "Total", *t, *j, *f])
+    rows.append(["00100", " ", " ", "01", None, None, None, "    0  歳", "years old"] + [9] * 9)
+    return rows
+
+
+def jinsui_books() -> dict[str, dict[str, Rows]]:
+    """key -> sheets, for the four files in ``jinsui.FILES`` (1946–2025 年)."""
+    return {
+        "t1_1920_2000": {
+            "第1表": jinsui_t1_sheet(range(1946, 2001), japanese_from=1950, okinawa=True)
+        },
+        "t1_2000_2020": {
+            "2000年～2015年": jinsui_t1_sheet(range(2000, 2016)),
+            "2015年～2020年": jinsui_t1_sheet(range(2015, 2021), era=False),
+        },
+        "t5_2020_2024": {"第５表": jinsui_t5_sheet(range(2020, 2025))},
+        "t1_2025": {"第１表": jinsui_age_sheet(2025)},
+    }
+
+
+@pytest.fixture
+def jfx() -> SimpleNamespace:
+    """Builders for e-Stat 人口推計."""
+    return SimpleNamespace(
+        NOTE_OKINAWA=JINSUI_NOTE_OKINAWA,
+        pop=jinsui_pop,
+        t1_sheet=jinsui_t1_sheet,
+        t5_sheet=jinsui_t5_sheet,
+        age_sheet=jinsui_age_sheet,
+        books=jinsui_books,
+    )

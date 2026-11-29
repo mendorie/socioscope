@@ -4,9 +4,10 @@ import pytest
 
 from socioscope_core.core.pipeline import Context, Stage
 from socioscope_core.testing.fakes import FakeFetcher, InMemoryRawStore, InMemoryTableStore
-from theme_crime_japan import moj, npa
+from theme_crime_japan import jinsui, moj, npa
 from theme_crime_japan.pipeline import (
     FOREIGN_TABLE,
+    JINSUI_TABLE,
     MOJ_OFFENSES_TABLE,
     MOJ_TOTALS_TABLE,
     OFFENSES_TABLE,
@@ -63,7 +64,8 @@ def npa_ctx(fx: SimpleNamespace, **extra: bytes) -> Context:
 def others() -> list[str]:
     """Raw names of every file the fake fetcher does not serve (all but 警察庁 R07)."""
     names = [npa.raw_name(e, k) for e in npa.EDITIONS if e != "R07" for k in npa.keys(e)]
-    return sorted(names + [moj.raw_name(k) for k in moj.tables()])
+    names += [moj.raw_name(k) for k in moj.tables()]
+    return sorted(names + [jinsui.raw_name(k) for k in jinsui.tables()])
 
 
 def test_fetch_does_not_download_a_workbook_that_is_already_in_raw(fx: SimpleNamespace) -> None:
@@ -354,8 +356,8 @@ def test_mart_adds_the_white_paper_years_to_the_panel(
 
     assert result.written == (PANEL_TABLE,) and result.skipped == ()
     panel = ctx.tables.read_table(PANEL_TABLE)
-    # 5 categories × 3 metrics × 1954–1995 年 + 総人口 1954–1998 年
-    assert len(panel) == 5 * 3 * 42 + 45
+    # 5 categories × 3 metrics × 1954–1995 年
+    assert len(panel) == 5 * 3 * 42
     assert {r["source"] for r in panel} == {
         "moj_hakusho",
         "moj_hakusho_def1965",
@@ -393,3 +395,106 @@ def test_mart_reports_white_paper_tables_that_fail_their_cross_check(
 
     assert result.written == ()
     assert any(s.startswith("moj_hakusho: check failed") for s in result.skipped)
+
+
+# ---- estat_jinsui: e-Stat 人口推計（総人口・日本人人口）--------------------------------------
+
+
+def jinsui_ctx(fx: SimpleNamespace, jfx: SimpleNamespace, **extra: bytes) -> Context:
+    responses = {jinsui.url(k): fx.xlsx_bytes(sheets) for k, sheets in jfx.books().items()}
+    responses.update(extra)
+    return Context(
+        fetcher=FakeFetcher(responses),
+        raw=InMemoryRawStore(),
+        tables=InMemoryTableStore(),
+        sources=frozenset({jinsui.SOURCE}),
+    )
+
+
+def test_fetch_stores_the_population_files_once(fx: SimpleNamespace, jfx: SimpleNamespace) -> None:
+    ctx = jinsui_ctx(fx, jfx)
+
+    result = PIPELINE.run(Stage.FETCH, ctx)
+    again = PIPELINE.run(Stage.FETCH, ctx)
+
+    assert result.written == tuple(
+        f"crime-japan/estat_jinsui/{jinsui.raw_name(k)}" for k in jinsui.tables()
+    )
+    assert result.skipped == () and again.written == ()
+    assert len(ctx.fetcher.requested) == 4
+    assert {r.license for r in ctx.raw.records()} == {jinsui.LICENSE}
+    assert [r.url for r in ctx.raw.records()] == [jinsui.url(k) for k in jinsui.tables()]
+
+
+def test_fetch_does_not_store_a_population_payload_that_is_not_xlsx(
+    fx: SimpleNamespace, jfx: SimpleNamespace
+) -> None:
+    ctx = jinsui_ctx(fx, jfx, **{jinsui.url("t1_2025"): b"<html>error</html>"})
+
+    result = PIPELINE.run(Stage.FETCH, ctx)
+
+    assert any(s.startswith("t1_2025.xlsx: non-xlsx payload") for s in result.skipped)
+    assert "t1_2025.xlsx" not in [r.name for r in ctx.raw.records()]
+
+
+def test_stage_writes_the_population_table(fx: SimpleNamespace, jfx: SimpleNamespace) -> None:
+    ctx = jinsui_ctx(fx, jfx)
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == (JINSUI_TABLE,) and result.skipped == ()
+    assert JINSUI_TABLE == "staged/estat/jinsui_national"
+    rows = ctx.tables.read_table(JINSUI_TABLE)
+    # 1946–2000, 2000–2020, 2020–2024, 2025 年 × 2 区分 × 3 性別
+    assert len(rows) == (55 + 21 + 5 + 1) * 6
+    assert tuple(rows[0]) == jinsui.COLUMNS
+
+
+def test_stage_writes_no_population_table_when_a_file_is_not_recognised(
+    fx: SimpleNamespace, jfx: SimpleNamespace
+) -> None:
+    # 一部の年だけの人口表は分母に使えない: 1 つでも読めなければ staged を書かない
+    wrong = fx.xlsx_bytes({"第１表": jfx.age_sheet(2024)})
+    ctx = jinsui_ctx(fx, jfx, **{jinsui.url("t1_2025"): wrong})
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == ()
+    assert any(s.startswith("t1_2025.xlsx: layout not recognised") for s in result.skipped)
+    assert JINSUI_TABLE not in ctx.tables.list_tables()
+
+
+def test_mart_adds_the_population_to_the_panel(fx: SimpleNamespace, jfx: SimpleNamespace) -> None:
+    ctx = jinsui_ctx(fx, jfx)
+    for stage in (Stage.FETCH, Stage.STAGE):
+        PIPELINE.run(stage, ctx)
+
+    result = PIPELINE.run(Stage.MART, ctx)
+
+    assert result.written == (PANEL_TABLE,) and result.skipped == ()
+    panel = ctx.tables.read_table(PANEL_TABLE)
+    assert len(panel) == 80 + 76  # 総人口 1946–2025、日本人人口 1950–2025
+    assert {(r["category"], r["metric"], r["source"]) for r in panel} == {
+        ("all", "population", "estat_jinsui")
+    }
+    assert panel == build_panel(panel)
+
+
+def test_mart_reports_population_files_that_disagree(
+    fx: SimpleNamespace, jfx: SimpleNamespace
+) -> None:
+    ctx = jinsui_ctx(fx, jfx)
+    for stage in (Stage.FETCH, Stage.STAGE):
+        PIPELINE.run(stage, ctx)
+    rows = ctx.tables.read_table(JINSUI_TABLE)
+    for r in rows:
+        if (r["file"], r["year"], r["group"], r["sex"]) == ("t5_2020_2024", 2020, "total", "both"):
+            r["population_thousand"] = 1
+    ctx.tables.write_table(JINSUI_TABLE, rows)
+
+    result = PIPELINE.run(Stage.MART, ctx)
+
+    assert result.written == ()
+    assert any(s.startswith("estat_jinsui: check failed") for s in result.skipped)

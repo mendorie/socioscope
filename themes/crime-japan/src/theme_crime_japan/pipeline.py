@@ -8,7 +8,7 @@ run. Sources are adopted one by one after `/new-source` checks licence and table
 
 from socioscope_core.core.pipeline import Context, Stage, StageResult
 from socioscope_core.ports.fetcher import FetchError
-from theme_crime_japan import moj, npa
+from theme_crime_japan import jinsui, moj, npa
 
 THEME = "crime-japan"
 PANEL_TABLE = "marts/crime_japan_panel"
@@ -49,6 +49,7 @@ def fetch(ctx: Context) -> StageResult:
     notes: list[str] = []
     written, skipped, notes = _fetch_npa(ctx, written, skipped, notes)
     written, skipped, notes = _fetch_moj(ctx, written, skipped, notes)
+    written, skipped, notes = _fetch_jinsui(ctx, written, skipped, notes)
     return StageResult(
         stage=Stage.FETCH, written=tuple(written), skipped=tuple(skipped), notes=tuple(notes)
     )
@@ -59,6 +60,7 @@ def stage(ctx: Context) -> StageResult:
     skipped: list[str] = []
     written, skipped = _stage_npa(ctx, written, skipped)
     written, skipped = _stage_moj(ctx, written, skipped)
+    written, skipped = _stage_jinsui(ctx, written, skipped)
     return StageResult(stage=Stage.STAGE, written=tuple(written), skipped=tuple(skipped))
 
 
@@ -71,6 +73,7 @@ def mart(ctx: Context) -> StageResult:
     rows: list[dict[str, object]] = []
     rows, skipped, notes = _mart_npa(ctx, rows, skipped, notes)
     rows, skipped, notes = _mart_moj(ctx, rows, skipped, notes)
+    rows, skipped, notes = _mart_jinsui(ctx, rows, skipped, notes)
     if rows:
         ctx.tables.write_table(PANEL_TABLE, build_panel(rows))
         written.append(PANEL_TABLE)
@@ -237,5 +240,86 @@ def _mart_moj(
         )
     except ValueError as e:
         skipped.append(f"{moj.SOURCE}: check failed, no rows added ({e})")
+        return rows, skipped, notes
+    return rows + new_rows, skipped, notes + new_notes
+
+
+# ---- estat_jinsui: e-Stat 人口推計（総人口・日本人人口、各年 10 月 1 日現在）-----------------
+
+JINSUI_TABLE = "staged/estat/jinsui_national"
+
+
+def _fetch_jinsui(
+    ctx: Context, written: list[str], skipped: list[str], notes: list[str]
+) -> tuple[list[str], list[str], list[str]]:
+    if not ctx.wants(jinsui.SOURCE):
+        return written, skipped, notes
+    kept: list[str] = []
+    for key in jinsui.tables():
+        url, name = jinsui.url(key), jinsui.raw_name(key)
+        if ctx.raw.get(theme=THEME, source=jinsui.SOURCE, name=name) is not None:
+            # Each file is a fixed table (statInfId): one download, not one per run.
+            kept.append(name)
+            continue
+        try:
+            payload = ctx.fetcher.fetch(url)
+        except FetchError as e:
+            skipped.append(f"{name}: {e}")
+            continue
+        if not payload.startswith(_XLSX_MAGIC):
+            skipped.append(f"{name}: non-xlsx payload")
+            continue
+        rec = ctx.raw.put(
+            theme=THEME,
+            source=jinsui.SOURCE,
+            name=name,
+            url=url,
+            license=jinsui.LICENSE,
+            payload=payload,
+        )
+        written.append(rec.relative_path)
+    if kept:
+        notes.append(f"jinsui: {len(kept)} already in raw, not fetched again: {', '.join(kept)}")
+    return written, skipped, notes
+
+
+def _stage_jinsui(
+    ctx: Context, written: list[str], skipped: list[str]
+) -> tuple[list[str], list[str]]:
+    if not ctx.wants(jinsui.SOURCE):
+        return written, skipped
+    rows: list[dict[str, object]] = []
+    complete = True
+    for key in jinsui.tables():
+        name = jinsui.raw_name(key)
+        payload = ctx.raw.get(theme=THEME, source=jinsui.SOURCE, name=name)
+        if payload is None:
+            skipped.append(f"{name}: raw missing (run fetch)")
+            complete = False
+            continue
+        try:
+            rows += jinsui.parse(key, npa.workbook_sheets(payload, "xlsx"))
+        except ValueError as e:
+            skipped.append(f"{name}: layout not recognised ({e})")
+            complete = False
+    # A population table with some years missing is not a usable denominator: all or nothing.
+    if complete:
+        ctx.tables.write_table(JINSUI_TABLE, rows)
+        written.append(JINSUI_TABLE)
+    return written, skipped
+
+
+def _mart_jinsui(
+    ctx: Context, rows: list[dict[str, object]], skipped: list[str], notes: list[str]
+) -> tuple[list[dict[str, object]], list[str], list[str]]:
+    if not ctx.wants(jinsui.SOURCE):
+        return rows, skipped, notes
+    if JINSUI_TABLE not in ctx.tables.list_tables():
+        skipped.append(f"{JINSUI_TABLE}: staged missing (run stage)")
+        return rows, skipped, notes
+    try:
+        new_rows, new_notes = jinsui.build_panel_rows(ctx.tables.read_table(JINSUI_TABLE))
+    except ValueError as e:
+        skipped.append(f"{jinsui.SOURCE}: check failed, no rows added ({e})")
         return rows, skipped, notes
     return rows + new_rows, skipped, notes + new_notes

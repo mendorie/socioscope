@@ -309,7 +309,8 @@ def build_panel_rows(
       other_penal = penal_code − juyo。
     - 定義の違う年は source を分ける（``SOURCE_DEF1955`` / ``SOURCE_DEF1965``）。source を明示して
       選ばない限り、1966 年以降や警察庁の系列と連結されない。
-    - 総人口（千人 → 人）は全年、category = all / metric = population。
+    - 総人口は panel に載せない（staged にはある）。分母は e-Stat 人口推計（``jinsui``）を正とする。
+      両者は 1946–2024 年の全年で千人単位まで一致する。
     検算: 資料 1-2 の「刑法犯」= 資料 1-1（``KNOWN_TOTAL_DIFFS`` 以外は停止）。
     """
     by_crime: dict[tuple[int, str], Mapping[str, object]] = {
@@ -344,7 +345,6 @@ def build_panel_rows(
 
     for t in totals:
         year = int(str(t["year"]))
-        emit(year, "all", "population", round(float(str(t["population_thousand"])) * 1000), SOURCE)
         for metric in PANEL_METRICS:
             a, b = summed(year, (TOTAL_LABEL,), metric), int(str(t[metric]))
             if a == b:
