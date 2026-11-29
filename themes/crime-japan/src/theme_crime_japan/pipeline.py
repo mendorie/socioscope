@@ -8,7 +8,7 @@ run. Sources are adopted one by one after `/new-source` checks licence and table
 
 from socioscope_core.core.pipeline import Context, Stage, StageResult
 from socioscope_core.ports.fetcher import FetchError
-from theme_crime_japan import jinsui, moj, npa, sotai, survey, zairyu
+from theme_crime_japan import jinsui, moj, npa, nyukan, sotai, survey, zairyu
 
 THEME = "crime-japan"
 PANEL_TABLE = "marts/crime_japan_panel"
@@ -52,6 +52,7 @@ def fetch(ctx: Context) -> StageResult:
     written, skipped, notes = _fetch_moj(ctx, written, skipped, notes)
     written, skipped, notes = _fetch_jinsui(ctx, written, skipped, notes)
     written, skipped, notes = _fetch_zairyu(ctx, written, skipped, notes)
+    written, skipped, notes = _fetch_nyukan(ctx, written, skipped, notes)
     written, skipped, notes = _fetch_survey(ctx, written, skipped, notes)
     return StageResult(
         stage=Stage.FETCH, written=tuple(written), skipped=tuple(skipped), notes=tuple(notes)
@@ -68,6 +69,7 @@ def stage(ctx: Context, manual: survey.ManualTables | None = None) -> StageResul
     written, skipped = _stage_moj(ctx, written, skipped)
     written, skipped = _stage_jinsui(ctx, written, skipped)
     written, skipped = _stage_zairyu(ctx, written, skipped)
+    written, skipped = _stage_nyukan(ctx, written, skipped)
     written, skipped = _stage_survey(ctx, manual, written, skipped)
     return StageResult(stage=Stage.STAGE, written=tuple(written), skipped=tuple(skipped))
 
@@ -788,4 +790,79 @@ def _stage_survey(
         return written, skipped
     ctx.tables.write_table(REASONS_TABLE, reasons)
     written.append(REASONS_TABLE)
+    return written, skipped
+
+
+# ---- estat_nyukan: e-Stat 出入国管理統計 出国外国人の滞在期間（短期滞在者、2012–2021 年）------
+
+# staged だけ（追加の分析 R2b の入力。滞在期間の階級の次元は panel に無いので mart は読まない）。
+NYUKAN_TABLE = "staged/estat/nyukan_short_stay"
+
+
+def _nyukan_raw(ctx: Context, year: int) -> tuple[str, bytes] | None:
+    """The year's raw under whichever format it was stored (xls / xlsx)."""
+    for name in nyukan.raw_names(year):
+        payload = ctx.raw.get(theme=THEME, source=nyukan.SOURCE, name=name)
+        if payload is not None:
+            return name, payload
+    return None
+
+
+def _fetch_nyukan(
+    ctx: Context, written: list[str], skipped: list[str], notes: list[str]
+) -> tuple[list[str], list[str], list[str]]:
+    if not ctx.wants(nyukan.SOURCE):
+        return written, skipped, notes
+    kept: list[str] = []
+    for year in nyukan.years():
+        stem, url = nyukan.raw_stem(year), nyukan.url(year)
+        if (found := _nyukan_raw(ctx, year)) is not None:
+            # A yearbook table is published once: one download, not one per run.
+            kept.append(found[0])
+            continue
+        try:
+            payload = ctx.fetcher.fetch(url)
+        except FetchError as e:
+            skipped.append(f"{stem}: {e}")
+            continue
+        ext = nyukan.ext_of(payload)
+        if ext is None:
+            # An error page served with HTTP 200 must not enter raw / the manifest.
+            skipped.append(f"{stem}: non-Excel payload")
+            continue
+        rec = ctx.raw.put(
+            theme=THEME,
+            source=nyukan.SOURCE,
+            name=nyukan.raw_name(year, ext),
+            url=url,
+            license=nyukan.LICENSE,
+            payload=payload,
+        )
+        written.append(rec.relative_path)
+    if kept:
+        notes.append(f"nyukan: {len(kept)} already in raw, not fetched again")
+    return written, skipped, notes
+
+
+def _stage_nyukan(
+    ctx: Context, written: list[str], skipped: list[str]
+) -> tuple[list[str], list[str]]:
+    """検算（見出し・階級の和 = 総数・シート名の年）を通った年だけ書く。"""
+    if not ctx.wants(nyukan.SOURCE):
+        return written, skipped
+    rows: list[dict[str, object]] = []
+    for year in nyukan.years():
+        found = _nyukan_raw(ctx, year)
+        if found is None:
+            skipped.append(f"{nyukan.raw_stem(year)}: raw missing (run fetch)")
+            continue
+        name, payload = found
+        try:
+            sheets = npa.workbook_sheets(payload, name.rsplit(".", 1)[1])
+            rows.extend(nyukan.parse(year, sheets, name))
+        except ValueError as e:
+            skipped.append(f"{name}: check failed, not written ({e})")
+    if rows:
+        ctx.tables.write_table(NYUKAN_TABLE, rows)
+        written.append(NYUKAN_TABLE)
     return written, skipped

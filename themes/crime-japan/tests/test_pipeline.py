@@ -4,7 +4,7 @@ import pytest
 
 from socioscope_core.core.pipeline import Context, Stage
 from socioscope_core.testing.fakes import FakeFetcher, InMemoryRawStore, InMemoryTableStore
-from theme_crime_japan import jinsui, moj, npa, sotai, survey, zairyu
+from theme_crime_japan import jinsui, moj, npa, nyukan, sotai, survey, zairyu
 from theme_crime_japan.pipeline import (
     FOREIGN_TABLE,
     HAKUSHO_CHIAN_TABLE,
@@ -14,6 +14,7 @@ from theme_crime_japan.pipeline import (
     MOJ_OFFENSES_TABLE,
     MOJ_TOTALS_TABLE,
     NPA_AGE_TABLE,
+    NYUKAN_TABLE,
     OFFENSES_TABLE,
     PANEL_COLUMNS,
     PANEL_TABLE,
@@ -78,6 +79,7 @@ def others() -> list[str]:
     names = [npa.raw_name(e, k) for e in npa.EDITIONS if e != "R07" for k in npa.keys(e)]
     names += [npa.raw_name("R07", "age"), sotai.RAW_NAME, survey.RAW_NAME]
     names += [moj.raw_name(k) for k in moj.tables()]
+    names += [nyukan.raw_stem(y) for y in nyukan.years()]  # 拡張子は取得した中身で決まる
     names += [jinsui.raw_name(k) for k in jinsui_keys()]
     names += [zairyu.age_raw_name(y) for y in zairyu.age_years()]
     names += [zairyu.pref_raw_name(y) for y in zairyu.pref_years()]
@@ -1391,6 +1393,146 @@ def test_mart_does_not_read_the_status_table(fx: SimpleNamespace, sfx: SimpleNam
     assert result.written == (PANEL_TABLE,)
     assert ctx.tables.read_table(PANEL_TABLE) == before
     assert not [r for r in before if r["source"] == sotai.SOURCE]
+
+
+# ---- estat_nyukan: e-Stat 出入国管理統計 出国外国人の滞在期間（短期滞在者）-------------------
+
+XLS_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+
+
+def nyukan_ctx(fx: SimpleNamespace, nfx: SimpleNamespace, **extra: bytes) -> Context:
+    responses = {nyukan.url(y): fx.xlsx_bytes(nfx.sheet(y)) for y in nfx.YEARS}
+    responses.update(extra)
+    return Context(
+        fetcher=FakeFetcher(responses),
+        raw=InMemoryRawStore(),
+        tables=InMemoryTableStore(),
+        sources=frozenset({nyukan.SOURCE}),
+    )
+
+
+def test_fetch_stores_the_departure_tables_once_with_licence_under_the_format_they_have(
+    fx: SimpleNamespace, nfx: SimpleNamespace
+) -> None:
+    # 年によって xls と xlsx が混じる: 拡張子は中身の magic で決める
+    ctx = nyukan_ctx(fx, nfx, **{nyukan.url(2012): XLS_MAGIC + b"old excel"})
+
+    result = PIPELINE.run(Stage.FETCH, ctx)
+    again = PIPELINE.run(Stage.FETCH, ctx)
+
+    assert result.written[:2] == (
+        "crime-japan/estat_nyukan/nyukan_short_stay_2012.xls",
+        "crime-japan/estat_nyukan/nyukan_short_stay_2013.xlsx",
+    )
+    assert len(result.written) == 10 and result.skipped == ()
+    assert again.written == () and again.skipped == ()
+    assert ctx.fetcher.requested == [nyukan.url(y) for y in nfx.YEARS]  # type: ignore[attr-defined]
+    records = ctx.raw.records()
+    assert len(records) == 10
+    assert {r.license for r in records} == {nyukan.LICENSE}
+    assert records[0].url == nyukan.url(2012)
+    assert any("10 already in raw" in n for n in again.notes)
+
+
+def test_fetch_does_not_store_a_departure_payload_that_is_not_excel(
+    fx: SimpleNamespace, nfx: SimpleNamespace
+) -> None:
+    ctx = nyukan_ctx(fx, nfx, **{nyukan.url(2014): b"<html>Access Denied</html>"})
+
+    result = PIPELINE.run(Stage.FETCH, ctx)
+
+    assert result.skipped == ("nyukan_short_stay_2014: non-Excel payload",)
+    assert len(result.written) == 9
+    assert "nyukan_short_stay_2014" not in " ".join(r.name for r in ctx.raw.records())
+
+
+def test_stage_writes_the_departures_by_length_of_stay_table(
+    fx: SimpleNamespace, nfx: SimpleNamespace
+) -> None:
+    ctx = nyukan_ctx(fx, nfx)
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == (NYUKAN_TABLE,) and result.skipped == ()
+    assert NYUKAN_TABLE == "staged/estat/nyukan_short_stay"
+    rows = ctx.tables.read_table(NYUKAN_TABLE)
+    assert len(rows) == 150 and tuple(rows[0]) == nyukan.COLUMNS
+    assert nyukan.check_years(rows) == nfx.YEARS
+    assert [r["year"] for r in rows] == sorted(r["year"] for r in rows)
+    first = rows[0]
+    assert (first["year"], first["bin"], first["file"]) == (
+        *(2012, "le_5d"),
+        "nyukan_short_stay_2012.xlsx",
+    )
+    assert first["departures"] == nfx.counts(2012)[0] and first["total"] == sum(nfx.counts(2012))
+
+
+def test_stage_leaves_out_a_departure_year_that_fails_its_checks(
+    fx: SimpleNamespace, nfx: SimpleNamespace
+) -> None:
+    heading = nfx.sheet(2015)
+    next(iter(heading.values()))[2][8] = "30日以内"
+    total = nfx.sheet(2018)
+    next(iter(total.values()))[5][3] += 1.0
+    extra = {
+        nyukan.url(2015): fx.xlsx_bytes(heading),
+        nyukan.url(2018): fx.xlsx_bytes(total),
+        nyukan.url(2020): fx.xlsx_bytes(nfx.sheet(2019)),  # 違う年の年報
+        nyukan.url(2021): b"PK not a workbook",
+    }
+    ctx = nyukan_ctx(fx, nfx, **extra)
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == (NYUKAN_TABLE,)
+    assert [s.split(":")[0] for s in result.skipped] == [
+        f"nyukan_short_stay_{y}.xlsx" for y in (2015, 2018, 2020, 2021)
+    ]
+    assert "階級の見出し" in result.skipped[0] and "階級の和" in result.skipped[1]
+    rows = ctx.tables.read_table(NYUKAN_TABLE)
+    assert sorted({r["year"] for r in rows}) == [2012, 2013, 2014, 2016, 2017, 2019]
+    with pytest.raises(ValueError, match="2015"):
+        nyukan.check_years(rows)
+
+
+def test_stage_writes_no_departure_table_without_raw(nfx: SimpleNamespace) -> None:
+    ctx = Context(
+        fetcher=FakeFetcher({}),
+        raw=InMemoryRawStore(),
+        tables=InMemoryTableStore(),
+        sources=frozenset({nyukan.SOURCE}),
+    )
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == ()
+    assert result.skipped == tuple(
+        f"nyukan_short_stay_{y}: raw missing (run fetch)" for y in nfx.YEARS
+    )
+    assert ctx.tables.list_tables() == []
+
+
+def test_mart_does_not_read_the_departure_table(fx: SimpleNamespace, nfx: SimpleNamespace) -> None:
+    responses = {
+        npa.url("R07", "offenses"): fx.xlsx_bytes(fx.offense_sheets()),
+        npa.url("R07", "foreign"): fx.xlsx_bytes(fx.foreign_sheet(129)),
+    }
+    ctx = nyukan_ctx(fx, nfx, **responses)
+    ctx = Context(fetcher=ctx.fetcher, raw=ctx.raw, tables=ctx.tables)
+    for stage in (Stage.FETCH, Stage.STAGE):
+        PIPELINE.run(stage, ctx)
+    PIPELINE.run(Stage.MART, ctx)
+    before = ctx.tables.read_table(PANEL_TABLE)
+    assert NYUKAN_TABLE in ctx.tables.list_tables()
+    ctx.tables.write_table(NYUKAN_TABLE, [{"iso3": "changed"}])
+
+    result = PIPELINE.run(Stage.MART, ctx)
+
+    assert result.written == (PANEL_TABLE,)
+    assert ctx.tables.read_table(PANEL_TABLE) == before
+    assert not [r for r in before if r["source"] == nyukan.SOURCE]
 
 
 # ---- 治安の認識（H6）: 警察白書 図表特-34（npa_hakusho_h30）と手入力表（survey_chian_manual）----

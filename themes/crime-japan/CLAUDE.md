@@ -1,6 +1,6 @@
 # themes/crime-japan
 設計（問い・事前登録仮説 H1〜H6・用語と区分・判定基準）: `design/themes/crime-japan.md`。規約: root `CLAUDE.md`、`.claude/rules/themes.md`。
-データソースの調査記録: `design/data-sources.md`（候補表の crime-japan 行。採用時に「採用ソースの記録」へ節を足す）。採用済み（2026-11-29）: 警察庁 犯罪統計書（表 3、年次別 外国人、表 45 年齢・性別）、法務省 犯罪白書 資料 1-1・1-2、e-Stat 人口推計（全国の総人口・日本人人口、年齢各歳 × 男女別の総人口 2016–2025 年、都道府県別の総人口 2012–2025 年）、e-Stat 在留外国人統計（各年末の全国総数、年齢 × 男女別 2016–2025 年末、都道府県別 2012–2025 年末）、警察庁 組織犯罪の情勢 図表 3-10（来日外国人の在留資格別検挙人員 2016–2025 年）、治安に関する世論調査・アンケートの手入力表（内閣府 2004〜2021 年の 5 回、警察庁 2021〜2025 年）と、その照合用の警察白書 平成 30 年版 図表特-34。
+データソースの調査記録: `design/data-sources.md`（候補表の crime-japan 行。採用時に「採用ソースの記録」へ節を足す）。採用済み（2026-11-29）: 警察庁 犯罪統計書（表 3、年次別 外国人、表 45 年齢・性別）、法務省 犯罪白書 資料 1-1・1-2、e-Stat 人口推計（全国の総人口・日本人人口、年齢各歳 × 男女別の総人口 2016–2025 年、都道府県別の総人口 2012–2025 年）、e-Stat 在留外国人統計（各年末の全国総数、年齢 × 男女別 2016–2025 年末、都道府県別 2012–2025 年末）、警察庁 組織犯罪の情勢 図表 3-10（来日外国人の在留資格別検挙人員 2016–2025 年）、治安に関する世論調査・アンケートの手入力表（内閣府 2004〜2021 年の 5 回、警察庁 2021〜2025 年）と、その照合用の警察白書 平成 30 年版 図表特-34、e-Stat 出入国管理統計 年報「出国外国人の滞在期間（短期滞在者）」の総数の行（2012–2021 年、R2b 用）。
 
 ## 構成
 ```
@@ -29,11 +29,16 @@ src/theme_crime_japan/
   sotai.py      警察庁「組織犯罪の情勢」令和 7 年版 図表 3-10（来日外国人の在留資格別検挙人員、CSV・cp932）の純粋変換。
                 `parse(payload)`（検算つき。「－」は NULL）、`looks_like_table`（raw に入れる前の判定）、
                 `check_against_foreign`（犯罪統計書の来日外国人の検挙人員と照合）。source 名は `npa_sotai`
+  nyukan.py     e-Stat 出入国管理統計 年報「国籍・地域別 出国外国人の滞在期間（短期滞在者）」（2012–2021 年、R2b 用）の純粋変換。
+                `FILES`（10 年。2012・2013 年は xls、2014 年から xlsx: `ext_of` が magic で判定し raw 名の拡張子に使う）、
+                `parse`（「総数」の行だけ。見出しは `BINS` の 15 階級と完全一致で fail-closed、階級の和 = 総数、年はシート名
+                `YY-00-15`）、`check_years`（2012〜2021 年の連続・各年 15 階級）。source 名は `estat_nyukan`
   standardize.py 間接標準化（H4）の純粋関数。`CELLS`（7 年齢階級 × 男女）、`aggregate_arrests`（表 45 の 9 階級 → 7）、
                 `aggregate_population`（各歳 0〜100）、`aggregate_residents`（各歳・5 歳階級。14 歳 = 10–14 歳 × `share14`、
                 年齢不詳・性別その他は数えずに人数を返す。切れ目・重なり・階級またぎで止まる）、`base_rates` / `expected` /
                 `sir` / `crude_ratio`、判定 `judge_a` / `judge_b` / `level_label`、基準率の偏りの算術 `expected_japanese` /
-                `proportional_allocation` / `extreme_allocations`（期待値の最大・最小を与える配分）
+                `proportional_allocation` / `extreme_allocations`（期待値の最大・最小を与える配分）、R3b 用の
+                `single_age_bins`（テーブルデータの各歳の行 → `aggregate_residents` の入力。欠けた年齢は 0、age >= 80 は 80 歳以上へ）
   panel.py      パネル回帰（H5）の純粋関数。numpy のみ（外部の統計パッケージ・scipy は使わない）。`fe_ols`（年ダミー＋
                 単位の within 変換で二方向 FE、任意で単位別線形トレンド。完全な多重共線で ValueError）、`Fit`（係数、
                 CR1 = CR0 × G/(G−1) × (N−1)/(N−K)、K = within 変換後の列数、`ci` は自由度 G−1 の t）、`cluster_vcov`、
@@ -60,6 +65,7 @@ src/theme_crime_japan/
                 結果を見た後の点検（対数・期間）、図 4 枚。mart と staged/estat/jinsui_pref・zairyu_pref を結合し、
                 欠け・NULL・全国との不一致で止まる。回帰は panel.py（tests/test_panel.py）、結合は tests/test_analysis_r4.py）
                 a20261129_r5_perception.py（H6 の判定: 系列 (A) 内閣府面接・(B) 警察庁ネットごとに (i) 公表の「悪くなった」小計と (ii) (Y−1)÷(Y−11)−1、「過半」= 半数超、感度 Y÷(Y−10)、別掲 cao_mail・よくなった・時点間の向き・1 年変化（探索的）、H6b、図 3 枚。staged/survey 2 表と mart を読む。純粋関数と判定は tests/test_analysis_r5.py）
+                a20261129_r3b_status_split.py（R3 の点検、事前登録外・探索的・判定語なし: (1) 14 歳の実数で R3 の主仕様を再計算、(2) 来日外国人（3 資格以外）／定着居住者（永住者・永住者の配偶者等・特別永住者）に分けた未調整の比・期待検挙人員・SIR・分解・構成、図 2 枚。R3 の build_years に staged/estat/zairyu_status_age を足し、R3 の年齢別の表・2 群の和との照合で止まる。テストは tests/test_analysis_r3b.py）
 queries/        DuckDB 用 SQL（? バインド）
 reports/        <yyyy-mm-dd>-<slug>.md ＋ figures/
 tests/          conftest.py（実ファイルの様式を縮約したシートをテスト内で組み立てる。値は合成）＋ Fake による状態テスト
@@ -81,6 +87,7 @@ tests/          conftest.py（実ファイルの様式を縮約したシート�
 | `staged/estat/zairyu_pref` | year×unit | iso3, year, as_of, unit（`pref:NN` / `unknown` = 住居地が未定・不詳）, foreign_residents, file, source。2012–2025 年末、672 行（14 年 × 48）。年ごとの和（unknown を含む）は `zairyu_national` と一致（合わない年は書かない）。unknown は 2020 年末だけ 21,622 人と多い（他の年は 1,100〜7,900 人）。mart には載せない |
 | `staged/estat/zairyu_status_age` | year×status_code×sex×age | iso3, year, as_of, status（在留資格の名称。表記のまま、統合しない）, status_code（表のコード。`35` 永住者 / `37` 永住者の配偶者等 / `39` 特別永住者 は全年同じ）, sex（male / female / other）, age（各歳。上端の階級は下限）, age_open（True = 「80歳以上」）, age_unknown（True = 年齢不詳、age は NULL）, foreign_residents, file, source。2016–2025 年末、35,777 行（人数 0 の組は行なし）。全国計（国籍・地域と都道府県は集計済み）。**2019 年末だけ上端の階級が無く 0〜118 歳の各歳**（80 歳以上は `age >= 80` で足す）。資格は 31（2016 年末）〜36（2022 年末以降）で、コードと名称の対応は全年同じ。年齢不詳は 2016 年末 2 人・2017 年末 1 人、other は 2022 年末以降。年ごとに 和 = `zairyu_national`、性別 × 年齢の集計 = `zairyu_age`（2021 年末まで各歳、2022 年末から 5 歳階級）と完全一致した年だけ書く。mart には載せない |
 | `staged/npa/sotai_status` | year×status×law_category×stay | iso3, year, status（`total` = 総検挙人員 / 技能実習 / 短期滞在 / 留学 / 定住者 / 技術・人文知識・国際業務 / 日本人の配偶者等 / 特定技能 / 家族滞在 / 特定活動）, law_category（penal_code / special_law / all = 合計行）, stay（total = 小計・合計 / regular = 正規滞在 / illegal = 不法滞在（総ブロックのみ）/ overstay = 不法残留）, arrested_persons（「－」は NULL: 特定技能の 2016–2019 年）, edition, table_no, source（`npa_sotai`）。2016–2025 年、520 行。**対象は来日外国人だけ**（その他の外国人は入らない）。定住者など 5 資格は regular と合計だけ。総ブロックの小計は `hanzai_tokei_foreign` の foreign_rainichi と全年一致（合わなければ stage が書かない。npa の stage が先に要る）。mart には載せない |
+| `staged/estat/nyukan_short_stay` | year×bin | iso3, year, bin（滞在期間の階級: `le_5d` / `le_10d` / `le_15d` / `le_20d` / `le_1m` / `le_2m` / `le_3m` / `le_6m` / `le_1y` / `le_2y` / `le_3y` / `le_5y` / `le_10y` / `gt_10y` / `unknown` = 不詳）, bin_label（表の見出しを NFKC・空白除去したもの: `5日以内` … `10年を超える` / `不詳`）, departures（その年に出国した短期滞在者の人数）, total（その年の総数。全行に同じ値）, file, source（`estat_nyukan`）。2012–2021 年、150 行（10 年 × 15）。**表の「総数」の行だけ**（国籍・地域別は読まない）。再入国許可による出国者を含まない（2017 年の年報から注に「みなし再入国」が加わる）。階級の和（不詳を含む）= 総数、シート名の年 = 年報の年、の検算を通った年だけ書く（照合できる別の表は無い）。**2022 年以降の年報にはこの表が無い**。分析は `nyukan.check_years` で 10 年の連続を確かめてから使う。mart には載せない |
 | `staged/npa/hakusho_h30_chian` | year×option | iso3, year（2004 / 2006 / 2012 / 2017）, option（表の文言から「（％）」「（注）」を除いたもの: よくなったと思う / どちらかといえばよくなったと思う / どちらかと言えば悪くなったと思う / 悪くなったと思う / どちらともいえない / わからない）, share_pct（「-」= 選択肢なしは NULL: 2012・2017 年の「どちらともいえない」）, source（`npa_hakusho_h30`）。24 行。手入力表の照合用で、分析は `chian_perception` を使う。mart には載せない |
 | `staged/survey/chian_perception` | series×survey_year | iso3, year（= survey_year）, series（`cao_interview` / `cao_mail` / `npa_internet`）, survey_year（調査開始月の暦年）, survey_period, mode, population, n（有効回収数）, better_total, better, somewhat_better, worse_total, somewhat_worse, worse, neither, dont_know, no_answer（%。空欄は NULL）, source_title, source_url, verified, note, source（`survey_chian_manual`）。10 行。**手入力表**（`survey_chian.csv`）の行そのまま。**2021 年は cao_mail と npa_internet の 2 行があるので、year だけでは一意でない**。`cao_interview` の選択肢別 6 列が警察白書 図表特-34 と完全一致したときだけ書く（raw が無い・不一致なら書かない）。小計（`*_total`）は公表値で、選択肢の和と 0.1 ずれる行がある。`npa_internet` は小計だけ。mart には載せない |
 | `staged/survey/chian_reasons` | survey_year×reason_label | iso3, year（= survey_year）, survey_year, base_n（「悪くなった」と答えた人数）, reason_label（選択肢の文言のまま）, share_pct（複数回答）, rank_note, source_title, source_url, verified, source（`survey_chian_manual`）。3 行（2004・2006・2012 年）。**手入力表**（`survey_chian_reasons.csv`）。**機械照合の対象外**（検証だけで書く）。選択肢の文言が回で違うので系列として接続しない。mart には載せない |

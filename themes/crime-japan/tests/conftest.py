@@ -1367,3 +1367,69 @@ def vfx() -> SimpleNamespace:
         ),
         table_csv=table_csv,
     )
+
+
+# ---- e-Stat 出入国管理統計 出国外国人の滞在期間（短期滞在者）（実ファイルの様式、値は合成）------
+
+NYUKAN_YEARS = tuple(range(2012, 2022))
+# 2012 年の年報の見出し（全角の数字、「10年を／超える」は 2 行に分かれる）
+NYUKAN_HEAD_TOP = [
+    *("総数", "５日以内", "10日以内", "15日以内", "20日以内", "１月以内", "２月以内", "３月以内"),
+    *("６月以内", "１年以内", "２年以内", "３年以内", "５年以内", "10年以内", "10年を", "不詳"),
+]
+NYUKAN_HEAD_BOTTOM = [*[""] * 14, "超える", ""]
+
+
+def nyukan_counts(year: int) -> list[int]:
+    """総数の行の 15 階級（不詳を含む）。合成値。"""
+    return [(15 - i) * 1000 + (year - 2000) * (i + 1) for i in range(15)]
+
+
+def nyukan_sheet(year: int) -> dict[str, Rows]:
+    counts = nyukan_counts(year)
+    asia = [c // 2 for c in counts]
+    blank: list[object] = [""] * 19
+    rows: Rows = [
+        ["15　国籍・地域別　出国外国人の滞在期間（短期滞在者）", *[""] * 18],
+        list(blank),
+        ["国籍・地域", "", "", *NYUKAN_HEAD_TOP],
+        ["", "", "", *NYUKAN_HEAD_BOTTOM],
+        list(blank),
+        ["総数", "", "", float(sum(counts)), *[float(c) for c in counts]],
+        list(blank),
+        ["アジア", "", "", float(sum(asia)), *[float(c) for c in asia]],
+        list(blank),
+        ["", "ミャンマー", "", float(sum(asia)), *[float(c) for c in asia]],
+    ]
+    return {f"{year - 2000:02d}-00-15": rows}
+
+
+def nyukan_narrow_sheet(year: int) -> dict[str, Rows]:
+    """2021 年の年報の様式: 17 列、見出しは 1 行（セル内改行）、国籍も最初の列、空きは None、
+    値は int。表題は 2 列目（2015〜2020 年は 4 列目）。"""
+    counts = nyukan_counts(year)
+    asia = [c // 2 for c in counts]
+    head = [
+        a + ("\n" + b if b else "")
+        for a, b in zip(NYUKAN_HEAD_TOP, NYUKAN_HEAD_BOTTOM, strict=True)
+    ]
+    rows: Rows = [
+        [None, "15\u3000国籍・地域別\u3000出国外国人の滞在期間（短期滞在者）", *[None] * 15],
+        ["国籍・地域", *head],
+        ["総数", sum(counts), *counts],
+        ["アジア", sum(asia), *asia],
+        ["ミャンマー", sum(asia), *asia],
+        [None, " (注)\u3000この表は，再入国の許可を得て出国した者を含まない。", *[None] * 15],
+    ]
+    return {f"{year - 2000:02d}-00-15": rows}
+
+
+@pytest.fixture
+def nfx() -> SimpleNamespace:
+    """Builders for e-Stat 出入国管理統計 出国外国人の滞在期間（短期滞在者）."""
+    return SimpleNamespace(
+        YEARS=NYUKAN_YEARS,
+        counts=nyukan_counts,
+        sheet=nyukan_sheet,
+        narrow_sheet=nyukan_narrow_sheet,
+    )
