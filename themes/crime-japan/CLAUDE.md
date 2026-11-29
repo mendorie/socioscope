@@ -68,6 +68,7 @@ src/theme_crime_japan/
                 a20261129_r5_perception.py（H6 の判定: 系列 (A) 内閣府面接・(B) 警察庁ネットごとに (i) 公表の「悪くなった」小計と (ii) (Y−1)÷(Y−11)−1、「過半」= 半数超、感度 Y÷(Y−10)、別掲 cao_mail・よくなった・時点間の向き・1 年変化（探索的）、H6b、図 3 枚。staged/survey 2 表と mart を読む。純粋関数と判定は tests/test_analysis_r5.py）
                 a20261129_r3b_status_split.py（R3 の点検、事前登録外・探索的・判定語なし: (1) 14 歳の実数で R3 の主仕様を再計算、(2) 来日外国人（3 資格以外）／定着居住者（永住者・永住者の配偶者等・特別永住者）に分けた未調整の比・期待検挙人員・SIR・分解・構成、図 2 枚。R3 の build_years に staged/estat/zairyu_status_age を足し、R3 の年齢別の表・2 群の和との照合で止まる。テストは tests/test_analysis_r3b.py）
                 a20261129_r2b_short_stay.py（H3 の併記 3 の部分的な計算、2012–2021、探索的・判定語なし: 短期滞在者の年平均人数 V（出国者の滞在期間の階級 × 滞在日数の下限・中点・上限、年の日数で頭打ち、不詳は入れない）を在留外国人数に足した分母で、外国人計・来日のみの率と 2012 年起点の比、3 月以内までの版、R2 の損益分岐の検算、図 3 枚。mart と staged/estat/nyukan_short_stay を読み、check_years・V = 0 が R2 と一致・比の分解の恒等式で止まる。R2 の関数を import。テストは tests/test_analysis_r2b.py）
+                a20261129_note_figures.py（note 記事用の図 3 枚 note_r5_perception / note_r3_ratios / note_r4_changes。report の図と同じ数値で表記だけ平易にしたもの。新しい推定なし、R3・R4・R5 の関数を import。テストは tests/test_analysis_note_figures.py）
 queries/        DuckDB 用 SQL（? バインド）
 reports/        <yyyy-mm-dd>-<slug>.md ＋ figures/
                 2026-11-29-summary.md: R1〜R5・R2b・R3b の総括（既存の report・stdout の数値の引用だけで、新しい計算と analysis スクリプトは無い）
