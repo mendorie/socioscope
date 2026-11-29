@@ -88,6 +88,11 @@ PREFECTURES: tuple[str, ...] = (
     *("佐賀", "長崎", "熊本", "大分", "宮崎", "鹿児島", "沖縄"),
 )
 _PREF_CODE = {name: f"pref:{i + 1:02d}" for i, name in enumerate(PREFECTURES)}
+# 他の統計表（e-Stat）の表記: 「青森県」「東京都」と接尾辞が付く年と付かない年がある。
+_PREF_SUFFIX = {"北海道": "", "東京": "都", "京都": "府", "大阪": "府"}
+_PREF_BY_LABEL = _PREF_CODE | {
+    name + _PREF_SUFFIX.get(name, "県"): unit for name, unit in _PREF_CODE.items()
+}
 # Rows that are not prefectures: 北海道の方面本部 and 管区警察局 subtotals.
 _NON_PREF = frozenset(
     ("札幌", "函館", "旭川", "釧路", "北見", "東北", "関東", "中部", "近畿", "中国", "四国", "九州")
@@ -95,6 +100,23 @@ _NON_PREF = frozenset(
 
 Rows = list[list[object]]
 Sheets = dict[str, Rows]
+
+
+def prefecture_unit(label: object) -> str:
+    """都道府県名 → ``pref:NN``（``PREFECTURES`` の順）。都道府県でなければ ValueError。
+
+    表によって違う表記を揃える: 接尾辞の有無（青森／青森県）、字間の空白（青 森 県）、全角・半角、
+    コード付き（01：北海道。コードが名称と合わなければ止める）。
+    """
+    text = (
+        unicodedata.normalize("NFKC", re.sub(r"\s+", "", label)) if isinstance(label, str) else ""
+    )
+    m = re.match(r"^(\d\d):(.+)$", text)
+    unit = _PREF_BY_LABEL.get(m.group(2) if m else text)
+    if unit is None or (m is not None and unit != f"pref:{m.group(1)}"):
+        msg = f"not a prefecture: {label!r}"
+        raise ValueError(msg)
+    return unit
 
 
 def keys(edition: str) -> tuple[str, ...]:

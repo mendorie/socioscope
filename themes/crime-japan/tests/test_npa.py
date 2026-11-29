@@ -726,3 +726,37 @@ def test_age_totals_without_table_3_for_a_year_are_rejected(fx: SimpleNamespace)
 
     with pytest.raises(ValueError, match="2024"):
         npa.check_age_against_offenses(age, offenses)
+
+
+# ---- 都道府県名の正規化（他の統計表の都道府県別の行を同じ unit に揃える）--------------------
+
+
+@pytest.mark.parametrize(
+    ("label", "unit"),
+    [
+        ("北海道", "pref:01"),
+        ("北    海    道", "pref:01"),
+        ("青森", "pref:02"),
+        ("青森県", "pref:02"),
+        ("青 森 県", "pref:02"),
+        ("東京都", "pref:13"),
+        ("京都", "pref:26"),
+        ("京都府", "pref:26"),
+        ("大阪府", "pref:27"),
+        ("沖縄県　　　　", "pref:47"),
+        ("01：北海道", "pref:01"),
+        ("13:東京都", "pref:13"),
+        ("４７：沖縄県", "pref:47"),
+    ],
+)
+def test_prefecture_labels_are_normalised_to_the_unit_code(label: str, unit: str) -> None:
+    assert npa.prefecture_unit(label) == unit
+
+
+@pytest.mark.parametrize(
+    "label",
+    ["全国", "未定・不詳", "東京県", "北海道県", "札幌", "関東", "", None, "02：北海道", 13],
+)
+def test_a_label_that_is_not_a_prefecture_is_rejected(label: object) -> None:
+    with pytest.raises(ValueError, match="prefecture"):
+        npa.prefecture_unit(label)

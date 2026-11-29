@@ -8,6 +8,7 @@ from theme_crime_japan import jinsui, moj, npa, sotai, zairyu
 from theme_crime_japan.pipeline import (
     FOREIGN_TABLE,
     JINSUI_AGE_TABLE,
+    JINSUI_PREF_TABLE,
     JINSUI_TABLE,
     MOJ_OFFENSES_TABLE,
     MOJ_TOTALS_TABLE,
@@ -18,6 +19,7 @@ from theme_crime_japan.pipeline import (
     SOTAI_TABLE,
     THEME,
     ZAIRYU_AGE_TABLE,
+    ZAIRYU_PREF_TABLE,
     ZAIRYU_TABLE,
     build_panel,
 )
@@ -73,12 +75,14 @@ def others() -> list[str]:
     names += [moj.raw_name(k) for k in moj.tables()]
     names += [jinsui.raw_name(k) for k in jinsui_keys()]
     names += [zairyu.age_raw_name(y) for y in zairyu.age_years()]
+    names += [zairyu.pref_raw_name(y) for y in zairyu.pref_years()]
     return sorted(names + [zairyu.raw_name(y) for y in zairyu.years()])
 
 
 def jinsui_keys() -> tuple[str, ...]:
-    """総人口の系列の 4 ファイル＋年齢別の 5 ファイル（t1_2025 は両方が使うので 1 回）。"""
-    return tuple(dict.fromkeys((*jinsui.tables(), *jinsui.age_tables())))
+    """総人口の系列の 4 ファイル＋年齢別の 5 ファイル＋都道府県別の 2 ファイル（t1_2025 と
+    t5_2020_2024 は 2 つの表が使うので 1 回）。"""
+    return tuple(dict.fromkeys((*jinsui.tables(), *jinsui.age_tables(), *jinsui.pref_tables())))
 
 
 def test_fetch_does_not_download_a_workbook_that_is_already_in_raw(fx: SimpleNamespace) -> None:
@@ -514,7 +518,7 @@ def test_mart_reports_white_paper_tables_that_fail_their_cross_check(
 
 
 def jinsui_ctx(fx: SimpleNamespace, jfx: SimpleNamespace, **extra: bytes) -> Context:
-    books = {**jfx.books(), **jfx.age_books()}
+    books = {**jfx.pref_books(), **jfx.books(), **jfx.age_books()}
     responses = {jinsui.url(k): fx.xlsx_bytes(sheets) for k, sheets in books.items()}
     responses.update(extra)
     return Context(
@@ -535,7 +539,7 @@ def test_fetch_stores_the_population_files_once(fx: SimpleNamespace, jfx: Simple
         f"crime-japan/estat_jinsui/{jinsui.raw_name(k)}" for k in jinsui_keys()
     )
     assert result.skipped == () and again.written == ()
-    assert len(ctx.fetcher.requested) == 9  # 2025 年のファイルは 1 回だけ
+    assert len(ctx.fetcher.requested) == 11  # 2 つの表が使うファイルは 1 回だけ
     assert {r.license for r in ctx.raw.records()} == {jinsui.LICENSE}
     assert [r.url for r in ctx.raw.records()] == [jinsui.url(k) for k in jinsui_keys()]
 
@@ -557,7 +561,8 @@ def test_stage_writes_the_population_table(fx: SimpleNamespace, jfx: SimpleNames
 
     result = PIPELINE.run(Stage.STAGE, ctx)
 
-    assert result.written == (JINSUI_TABLE, JINSUI_AGE_TABLE) and result.skipped == ()
+    assert result.written == (JINSUI_TABLE, JINSUI_AGE_TABLE, JINSUI_PREF_TABLE)
+    assert result.skipped == ()
     assert JINSUI_TABLE == "staged/estat/jinsui_national"
     rows = ctx.tables.read_table(JINSUI_TABLE)
     # 1946–2000, 2000–2020, 2020–2024, 2025 年 × 2 区分 × 3 性別
@@ -643,7 +648,7 @@ def test_stage_writes_no_population_by_age_table_when_a_year_is_not_recognised(
 
     result = PIPELINE.run(Stage.STAGE, ctx)
 
-    assert result.written == (JINSUI_TABLE,)
+    assert result.written == (JINSUI_TABLE, JINSUI_PREF_TABLE)
     assert any(s.startswith("age_2022.xlsx: layout not recognised") for s in result.skipped)
     assert JINSUI_AGE_TABLE not in ctx.tables.list_tables()
 
@@ -659,7 +664,7 @@ def test_stage_writes_no_population_by_age_table_that_disagrees_with_the_nationa
 
     result = PIPELINE.run(Stage.STAGE, ctx)
 
-    assert result.written == (JINSUI_TABLE,)
+    assert result.written == (JINSUI_TABLE, JINSUI_PREF_TABLE)
     assert any(
         s.startswith(f"{JINSUI_AGE_TABLE}: check failed") and "2023" in s for s in result.skipped
     )
@@ -692,12 +697,121 @@ def test_mart_population_rows_do_not_depend_on_the_age_files(
     assert full.tables.read_table(PANEL_TABLE) == partial.tables.read_table(PANEL_TABLE)
 
 
+def test_stage_writes_the_population_by_prefecture_table(
+    fx: SimpleNamespace, jfx: SimpleNamespace
+) -> None:
+    ctx = jinsui_ctx(fx, jfx)
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    PIPELINE.run(Stage.STAGE, ctx)
+
+    assert JINSUI_PREF_TABLE == "staged/estat/jinsui_pref"
+    rows = ctx.tables.read_table(JINSUI_PREF_TABLE)
+    assert len(rows) == 14 * 47 and tuple(rows[0]) == jinsui.PREF_COLUMNS
+    assert [(r["year"], r["unit"]) for r in rows[:2]] == [(2012, "pref:01"), (2012, "pref:02")]
+    assert sorted({r["year"] for r in rows}) == list(range(2012, 2026))
+    for year in (2012, 2020, 2025):
+        total = sum(int(str(r["population_thousand"])) for r in rows if r["year"] == year)
+        assert total == jfx.pop(year)
+
+
+def test_stage_writes_no_population_by_prefecture_table_when_a_file_is_not_recognised(
+    fx: SimpleNamespace, jfx: SimpleNamespace
+) -> None:
+    # 年の欠けた都道府県別人口はパネルの分母に使えない。他の 2 表はそのまま書く
+    wrong = fx.xlsx_bytes(jfx.pref_books()["t5_2020_2024"])
+    ctx = jinsui_ctx(fx, jfx, **{jinsui.url("t2_2025"): wrong})
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == (JINSUI_TABLE, JINSUI_AGE_TABLE)
+    assert any(s.startswith("t2_2025.xlsx: layout not recognised") for s in result.skipped)
+    assert JINSUI_PREF_TABLE not in ctx.tables.list_tables()
+
+
+def test_stage_writes_no_population_by_prefecture_table_whose_national_row_disagrees(
+    fx: SimpleNamespace, jfx: SimpleNamespace
+) -> None:
+    book = jfx.pref_books()["t2_2025"]
+    national = next(r for r in book["第２表"] if len(r) > 7 and str(r[7]).startswith("全国"))
+    national[12] += 1  # 都道府県の和との差は許容幅の中だが、総人口の系列と 1 違う
+    ctx = jinsui_ctx(fx, jfx, **{jinsui.url("t2_2025"): fx.xlsx_bytes(book)})
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == (JINSUI_TABLE, JINSUI_AGE_TABLE)
+    assert any(
+        s.startswith(f"{JINSUI_PREF_TABLE}: check failed") and "2025" in s for s in result.skipped
+    )
+
+
+def test_stage_writes_no_population_by_prefecture_table_when_files_disagree_on_a_shared_year(
+    fx: SimpleNamespace, jfx: SimpleNamespace
+) -> None:
+    book = jfx.pref_books()["t5_2000_2020"]
+    sheet = book["総人口 (2015年～2020年)"]
+    sheet[11][9] += 1  # 北海道 2020 年
+    sheet[12][9] -= 1  # 青森県 2020 年（和は変えない）
+    ctx = jinsui_ctx(fx, jfx, **{jinsui.url("t5_2000_2020"): fx.xlsx_bytes(book)})
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == (JINSUI_TABLE, JINSUI_AGE_TABLE)
+    assert any(
+        s.startswith(f"{JINSUI_PREF_TABLE}: check failed") and "2020 pref:01" in s
+        for s in result.skipped
+    )
+
+
+def test_stage_writes_no_population_by_prefecture_table_without_the_national_series(
+    fx: SimpleNamespace, jfx: SimpleNamespace
+) -> None:
+    ctx = jinsui_ctx(fx, jfx, **{jinsui.url("t1_2000_2020"): b"<html></html>"})
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == ()
+    assert any(s.startswith(f"{JINSUI_PREF_TABLE}: check failed") for s in result.skipped)
+
+
+def test_stage_reports_a_missing_shared_population_file_once(
+    fx: SimpleNamespace, jfx: SimpleNamespace
+) -> None:
+    ctx = jinsui_ctx(fx, jfx, **{jinsui.url("t5_2020_2024"): b"<html></html>"})
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.skipped.count("t5_2020_2024.xlsx: raw missing (run fetch)") == 1
+    assert JINSUI_PREF_TABLE not in ctx.tables.list_tables()
+
+
+def test_other_population_tables_do_not_depend_on_the_prefecture_files(
+    fx: SimpleNamespace, jfx: SimpleNamespace
+) -> None:
+    missing = {jinsui.url(k): b"<html></html>" for k in ("t5_2000_2020", "t2_2025")}
+    full, partial = jinsui_ctx(fx, jfx), jinsui_ctx(fx, jfx, **missing)
+    for ctx in (full, partial):
+        for stage in (Stage.FETCH, Stage.STAGE, Stage.MART):
+            PIPELINE.run(stage, ctx)
+
+    assert JINSUI_PREF_TABLE not in partial.tables.list_tables()
+    for table in (JINSUI_TABLE, JINSUI_AGE_TABLE, PANEL_TABLE):
+        assert full.tables.read_table(table) == partial.tables.read_table(table)
+    assert "pref" not in {str(r["unit"])[:4] for r in full.tables.read_table(PANEL_TABLE)}
+
+
 # ---- estat_zairyu: e-Stat 在留外国人統計 第 1 表（各年末の在留外国人数）-----------------------
 
 
 def zairyu_ctx(fx: SimpleNamespace, zfx: SimpleNamespace, **extra: bytes) -> Context:
     responses = {zairyu.url(y): fx.xlsx_bytes(sheets) for y, sheets in zfx.books().items()}
     responses |= {zairyu.age_url(y): fx.xlsx_bytes(b) for y, b in zfx.age_books().items()}
+    responses |= {zairyu.pref_url(y): fx.xlsx_bytes(b) for y, b in zfx.pref_books().items()}
     responses.update(extra)
     return Context(
         fetcher=FakeFetcher(responses),
@@ -718,10 +832,13 @@ def test_fetch_stores_the_foreign_resident_files_once(
     assert result.written == (
         *(f"crime-japan/estat_zairyu/{zairyu.raw_name(y)}" for y in zairyu.years()),
         *(f"crime-japan/estat_zairyu/{zairyu.age_raw_name(y)}" for y in zairyu.age_years()),
+        *(f"crime-japan/estat_zairyu/{zairyu.pref_raw_name(y)}" for y in zairyu.pref_years()),
     )
     assert result.skipped == () and again.written == ()
-    assert len(ctx.fetcher.requested) == 14 + 10
-    assert [r.url for r in ctx.raw.records()][14:] == [zairyu.age_url(y) for y in range(2016, 2026)]
+    assert len(ctx.fetcher.requested) == 14 + 10 + 14
+    urls = [r.url for r in ctx.raw.records()]
+    assert urls[14:24] == [zairyu.age_url(y) for y in range(2016, 2026)]
+    assert urls[24:] == [zairyu.pref_url(y) for y in range(2012, 2026)]
     assert {r.license for r in ctx.raw.records()} == {zairyu.LICENSE}
 
 
@@ -733,7 +850,7 @@ def test_fetch_does_not_store_a_foreign_resident_payload_that_is_not_xlsx(
     result = PIPELINE.run(Stage.FETCH, ctx)
 
     assert any(s.startswith("zairyu_2020_12.xlsx: non-xlsx payload") for s in result.skipped)
-    assert len(ctx.raw.records()) == 13 + 10
+    assert len(ctx.raw.records()) == 13 + 10 + 14
 
 
 def test_stage_writes_one_row_per_year_end(fx: SimpleNamespace, zfx: SimpleNamespace) -> None:
@@ -742,7 +859,8 @@ def test_stage_writes_one_row_per_year_end(fx: SimpleNamespace, zfx: SimpleNames
 
     result = PIPELINE.run(Stage.STAGE, ctx)
 
-    assert result.written == (ZAIRYU_TABLE, ZAIRYU_AGE_TABLE) and result.skipped == ()
+    assert result.written == (ZAIRYU_TABLE, ZAIRYU_AGE_TABLE, ZAIRYU_PREF_TABLE)
+    assert result.skipped == ()
     assert ZAIRYU_TABLE == "staged/estat/zairyu_national"
     rows = ctx.tables.read_table(ZAIRYU_TABLE)
     assert [r["year"] for r in rows] == list(range(2012, 2026))
@@ -822,7 +940,7 @@ def test_stage_leaves_out_a_year_whose_age_table_cannot_be_read(
 
     result = PIPELINE.run(Stage.STAGE, ctx)
 
-    assert result.written == (ZAIRYU_TABLE, ZAIRYU_AGE_TABLE)
+    assert result.written == (ZAIRYU_TABLE, ZAIRYU_AGE_TABLE, ZAIRYU_PREF_TABLE)
     assert any(
         s.startswith("zairyu_age_2024_12.xlsx: layout not recognised") for s in result.skipped
     )
@@ -872,6 +990,103 @@ def test_mart_foreign_resident_rows_do_not_depend_on_the_age_files(
 
     assert ZAIRYU_AGE_TABLE not in partial.tables.list_tables()
     assert full.tables.read_table(PANEL_TABLE) == partial.tables.read_table(PANEL_TABLE)
+
+
+def test_stage_writes_the_foreign_residents_by_prefecture_table(
+    fx: SimpleNamespace, zfx: SimpleNamespace
+) -> None:
+    ctx = zairyu_ctx(fx, zfx)
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    PIPELINE.run(Stage.STAGE, ctx)
+
+    assert ZAIRYU_PREF_TABLE == "staged/estat/zairyu_pref"
+    rows = ctx.tables.read_table(ZAIRYU_PREF_TABLE)
+    assert len(rows) == 14 * 48 and tuple(rows[0]) == zairyu.PREF_COLUMNS
+    assert [(r["year"], r["unit"]) for r in rows[46:49]] == [
+        (2012, "pref:47"),
+        (2012, "unknown"),
+        (2013, "pref:01"),
+    ]
+    for year in range(2012, 2026):
+        total = sum(int(str(r["foreign_residents"])) for r in rows if r["year"] == year)
+        assert total == zfx.total(year)
+
+
+def test_stage_leaves_out_a_year_whose_prefecture_table_cannot_be_read(
+    fx: SimpleNamespace, zfx: SimpleNamespace
+) -> None:
+    wrong = fx.xlsx_bytes(zfx.pref_books()[2025])
+    ctx = zairyu_ctx(fx, zfx, **{zairyu.pref_url(2024): wrong, zairyu.pref_url(2014): wrong})
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == (ZAIRYU_TABLE, ZAIRYU_AGE_TABLE, ZAIRYU_PREF_TABLE)
+    for year in (2014, 2024):
+        assert any(
+            s.startswith(f"zairyu_pref_{year}_12.xlsx: layout not recognised")
+            for s in result.skipped
+        )
+    years = {r["year"] for r in ctx.tables.read_table(ZAIRYU_PREF_TABLE)}
+    assert years == set(range(2012, 2026)) - {2014, 2024}
+
+
+def test_stage_leaves_out_a_year_whose_prefectures_disagree_with_the_year_end_total(
+    fx: SimpleNamespace, zfx: SimpleNamespace
+) -> None:
+    sheets = zfx.pref_books()[2016]
+    rows = next(iter(sheets.values()))
+    rows[4][2] += 1  # 総数
+    rows[5][2] += 1  # 北海道: 表の中の検算は通るが、第 1 表より 1 多い
+    ctx = zairyu_ctx(fx, zfx, **{zairyu.pref_url(2016): fx.xlsx_bytes(sheets)})
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert any(
+        s.startswith("zairyu_pref_2016_12.xlsx: check failed") and "2016" in s
+        for s in result.skipped
+    )
+    assert 2016 not in {r["year"] for r in ctx.tables.read_table(ZAIRYU_PREF_TABLE)}
+
+
+def test_stage_leaves_out_a_prefecture_year_without_a_year_end_total(
+    fx: SimpleNamespace, zfx: SimpleNamespace
+) -> None:
+    ctx = zairyu_ctx(fx, zfx, **{zairyu.url(2020): b"<html></html>"})
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert any(s.startswith("zairyu_pref_2020_12.xlsx: check failed") for s in result.skipped)
+    assert 2020 not in {r["year"] for r in ctx.tables.read_table(ZAIRYU_PREF_TABLE)}
+
+
+def test_fetch_does_not_store_a_prefecture_payload_that_is_not_xlsx(
+    fx: SimpleNamespace, zfx: SimpleNamespace
+) -> None:
+    ctx = zairyu_ctx(fx, zfx, **{zairyu.pref_url(2025): b"<html>error</html>"})
+
+    result = PIPELINE.run(Stage.FETCH, ctx)
+
+    assert result.skipped == ("zairyu_pref_2025_12.xlsx: non-xlsx payload",)
+    assert "zairyu_pref_2025_12.xlsx" not in [r.name for r in ctx.raw.records()]
+
+
+def test_other_foreign_resident_tables_do_not_depend_on_the_prefecture_files(
+    fx: SimpleNamespace, zfx: SimpleNamespace
+) -> None:
+    missing = {zairyu.pref_url(y): b"<html></html>" for y in zairyu.pref_years()}
+    full, partial = zairyu_ctx(fx, zfx), zairyu_ctx(fx, zfx, **missing)
+    for ctx in (full, partial):
+        for stage in (Stage.FETCH, Stage.STAGE, Stage.MART):
+            PIPELINE.run(stage, ctx)
+
+    assert ZAIRYU_PREF_TABLE not in partial.tables.list_tables()
+    for table in (ZAIRYU_TABLE, ZAIRYU_AGE_TABLE, PANEL_TABLE):
+        assert full.tables.read_table(table) == partial.tables.read_table(table)
+    assert {r["unit"] for r in full.tables.read_table(PANEL_TABLE)} == {"national"}
 
 
 # ---- npa_sotai: 警察庁 組織犯罪の情勢 図表 3-10（在留資格別検挙人員）--------------------------

@@ -15,11 +15,18 @@ Years shared by two files (2000, 2020) or two sheets (2015) must agree, or the b
 
 年齢（各歳）× 男女別の総人口（2016–2025 年、H4 の間接標準化の基準率の分母）は ``AGE_FILES`` の
 6 ファイルから ``parse_age`` で読む（様式 3 種: 長期時系列 第 4 表 / DB 形式 / 2025 年版）。
+
+都道府県別の総人口（男女計、2012–2025 年、H5 の都道府県 × 年パネルの分母）は ``PREF_FILES`` の
+3 ファイルから ``parse_pref`` で読む（長期時系列 第 5 表 / 各年版 第 5 表 = 全国の系列と同じ
+ファイル / 2025 年版 第 2 表）。重複年（2015 年の 2 シート、2020 年の 2 ファイル）は一致を確かめる。
 """
 
 import re
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+
+from theme_crime_japan import npa
 
 SOURCE = "estat_jinsui"
 LICENSE = "政府標準利用規約2.0（出典：政府統計の総合窓口(e-Stat)、人口推計（総務省統計局））"
@@ -79,6 +86,45 @@ AGE_COLUMNS: tuple[str, ...] = (
 # 未満。年齢の行が 1 つ欠ける・重複する（数百千人）や桁の誤りは確実に超える。
 AGE_SUM_TOLERANCE = 12
 
+
+@dataclass(frozen=True)
+class PrefFile:
+    stat_inf_id: str
+    file_kind: int
+    layout: str  # t5long / t5 / t2
+    years: tuple[int, ...]  # the years read from the file
+
+
+# 都道府県別の総人口。2020–2024 年は総人口の系列と同じファイル（raw も 1 つ）。
+PREF_FILES: dict[str, PrefFile] = {
+    # 長期時系列 第 5 表。2000–2015 年と 2015–2020 年のシートから 2012 年以降だけ読む
+    # （在留外国人統計が 2012 年末から）。
+    "t5_2000_2020": PrefFile("000013168605", 4, "t5long", tuple(range(2012, 2021))),
+    "t5_2020_2024": PrefFile(
+        FILES["t5_2020_2024"].stat_inf_id,
+        FILES["t5_2020_2024"].file_kind,
+        "t5",
+        tuple(range(2020, 2025)),
+    ),
+    "t2_2025": PrefFile("000040526975", 4, "t2", (2025,)),
+}
+PREF_YEARS = range(2012, 2026)
+PREF_COLUMNS: tuple[str, ...] = (
+    "iso3",
+    "year",
+    "unit",  # pref:<2 桁コード>
+    "population_thousand",  # 総人口・男女計
+    "file",
+    "source",
+)
+# 都道府県の和と全国の行の差の許容幅（千人）。47 都道府県も全国も独立に千人単位へ丸めてあるので、
+# 和は全国とずれる。丸め誤差は 1 セルあたり ±0.5 の一様分布（標準偏差 0.29）で、差の標準偏差は
+# sqrt(48 / 12) = 2.0。実ファイル（2000–2025 年の 28 組: 長期時系列の 2 シート 22 年分、2020–2024
+# 年版、2025 年版。2026-11-29）の差は最大 4（2006・2011・2012 年が −4）。8 は 4 標準偏差で、丸め
+# だけで超える確率は 1 年あたり 1 万分の 1 未満。都道府県が 1 つ欠ける・重複する（最小の鳥取県で
+# 約 530 千人）や桁の誤りは確実に超える。
+PREF_SUM_TOLERANCE = 8
+
 # 「昭和20年～46年は沖縄県を含まない」（長期時系列 第 1 表の注）。
 OKINAWA_EXCLUDED = range(1945, 1972)
 _NOTE_OKINAWA = "昭和20年～46年は沖縄県を含まない"
@@ -111,8 +157,12 @@ def age_tables() -> tuple[str, ...]:
     return tuple(AGE_FILES)
 
 
+def pref_tables() -> tuple[str, ...]:
+    return tuple(PREF_FILES)
+
+
 def url(key: str) -> str:
-    f = FILES[key] if key in FILES else AGE_FILES[key]
+    f = FILES.get(key) or AGE_FILES.get(key) or PREF_FILES[key]
     return f"{BASE}?statInfId={f.stat_inf_id}&fileKind={f.file_kind}"
 
 
@@ -597,6 +647,300 @@ def check_age_totals(
                 shown = None if theirs is None else sorted(str(v) for v in theirs)
                 msg = f"年齢別人口 {year} {sex}: 総数 {mine} != 総人口の系列 {shown}"
                 raise ValueError(msg)
+
+
+# ---- 都道府県別 総人口 ---------------------------------------------------------------------
+
+_PREF_UNITS: tuple[str, ...] = tuple(f"pref:{n:02d}" for n in range(1, len(npa.PREFECTURES) + 1))
+_PrefCells = dict[tuple[int, str], int]  # (year, unit) -> 千人
+_PrefNational = dict[int, int]  # year -> 全国の行（千人）
+_NATIONAL = "全国"
+
+
+def _nfkc(v: object) -> str:
+    return unicodedata.normalize("NFKC", _squash(v))
+
+
+def _pref_unit(code: str, name: object, where: str) -> str:
+    """都道府県コード（2 桁）と名称の両方から unit を決める。食い違えば止める。"""
+    unit = npa.prefecture_unit(name)
+    if unit != f"pref:{code}":
+        msg = f"{where}: code {code} does not match the name {_squash(name)!r}"
+        raise ValueError(msg)
+    return unit
+
+
+def _put_pref(cells: _PrefCells, year: int, unit: str, value: int, where: str) -> None:
+    if (year, unit) in cells and cells[(year, unit)] != value:
+        msg = f"{where}: {year} {unit} is {value}, another sheet has {cells[(year, unit)]}"
+        raise ValueError(msg)
+    cells[(year, unit)] = value
+
+
+_T5LONG_SHEETS = ("総人口（2000年～2015年）", "総人口 (2015年～2020年)")
+_T5LONG_TITLE = "第5表都道府県別人口(各年10月1日現在)"
+
+
+def _t5long_year(v: object) -> int | None:
+    """Header cell → year: 2012（数値）or「2015年」."""
+    if (year := _year(v)) is not None:
+        return year
+    m = re.match(r"^(\d{4})年$", _squash(v))
+    return int(m.group(1)) if m else None
+
+
+def _pref_t5long(sheets: Mapping[str, Rows], key: str) -> tuple[_PrefCells, _PrefNational]:
+    wanted = PREF_FILES[key].years
+    cells: _PrefCells = {}
+    national: _PrefNational = {}
+    for name in _T5LONG_SHEETS:
+        rows = sheets.get(name)
+        where = f"{key} {name}"
+        if not rows:
+            msg = f"{key}: sheet {name} not found"
+            raise ValueError(msg)
+        title = _nfkc(_cell(rows[0], 0))
+        t = next((i for i, r in enumerate(rows) if _squash(_cell(r, 0)) == _NATIONAL), None)
+        if (
+            not title.startswith(_T5LONG_TITLE)
+            or title.endswith("(続き)")
+            or t is None
+            or not any(_squash(c) == "総人口" for r in rows[:t] for c in r)
+        ):
+            msg = f"{where}: title is not 第５表 都道府県別人口（各年10月1日現在）の総人口"
+            raise ValueError(msg)
+        # 年の行: 全国の行より上で、年が入っている最後の行（その上は和暦、下は脚注の印）。
+        h = next(
+            (i for i in range(t - 1, -1, -1) if any(_t5long_year(c) is not None for c in rows[i])),
+            None,
+        )
+        if h is None:
+            msg = f"{where}: header row (年) not found"
+            raise ValueError(msg)
+        found = [(y, i) for i, c in enumerate(rows[h]) if (y := _t5long_year(c)) is not None]
+        columns = dict(found)
+        if len(columns) != len(found):
+            msg = f"{where}: years are not consecutive (a year is printed twice)"
+            raise ValueError(msg)
+        _check_consecutive(list(columns), where)
+        first = min(columns.values())
+        for year in (y for y in wanted if y in columns):
+            at = f"{where}: {year} 全国"
+            value = _age_value(_cell(rows[t], columns[year]), at)
+            if national.setdefault(year, value) != value:
+                msg = f"{at} is {value}, another sheet has {national[year]}"
+                raise ValueError(msg)
+        for r in rows[t + 1 :]:
+            text = _squash(_cell(r, 0))
+            if text.startswith(("*", "注")):
+                break
+            code, label = _squash(_cell(r, 1)), _cell(r, 2)
+            if not any(c is not None and _squash(c) for c in r[: first + 1]):
+                continue
+            if text or not re.match(r"^\d\d$", code):
+                msg = f"{where}: not a prefecture row: {[text, code, _squash(label)]}"
+                raise ValueError(msg)
+            unit = _pref_unit(code, label, where)
+            for year in (y for y in wanted if y in columns):
+                at = f"{where}: {year} {unit}"
+                _put_pref(cells, year, unit, _age_value(_cell(r, columns[year]), at), at)
+    return cells, national
+
+
+def _pref_t5(sheets: Mapping[str, Rows], key: str) -> tuple[_PrefCells, _PrefNational]:
+    found = [(name, rows) for name, rows in sheets.items() if rows]
+    if len(found) != 1:
+        msg = f"{key}: {len(found)} non-empty sheets (expected 1)"
+        raise ValueError(msg)
+    name, rows = found[0]
+    where = f"{key} {name}"
+    h = next((i for i, r in enumerate(rows) if "人口区分" in [_squash(c) for c in r]), None)
+    if h is None:
+        msg = f"{where}: header row (人口区分) not found"
+        raise ValueError(msg)
+    head = [_squash(c) for c in rows[h]]
+    at = head.index("人口区分")
+    if tuple(head[at : at + len(_T5_HEAD)]) != _T5_HEAD:
+        msg = f"{where}: header columns changed"
+        raise ValueError(msg)
+    columns = {int(m.group(1)): i for i, c in enumerate(head) if (m := re.match(r"^(\d{4})年$", c))}
+    cells: _PrefCells = {}
+    national: _PrefNational = {}
+    for r in rows[h + 1 :]:
+        if (_squash(_cell(r, at)), _squash(_cell(r, at + 1))) != ("総人口", "男女計"):
+            continue
+        code, label = _squash(_cell(r, at + 2)), _cell(r, at + 3)
+        if not re.match(r"^\d\d000$", code) or _squash(_cell(r, at + 5)) != "千人":
+            msg = f"{where}: unexpected 総人口・男女計 row {[_squash(c) for c in r[at : at + 6]]}"
+            raise ValueError(msg)
+        if code != _NATIONAL_CODE:
+            unit = _pref_unit(code[:2], label, where)
+        elif _squash(label) != _NATIONAL:
+            msg = f"{where}: code {code} does not match the name {_squash(label)!r}"
+            raise ValueError(msg)
+        for year in (y for y in PREF_FILES[key].years if y in columns):
+            value = _age_value(_cell(r, columns[year]), f"{where}: {year} {_squash(label)}")
+            if code != _NATIONAL_CODE:
+                _put_pref(cells, year, unit, value, where)
+            elif national.setdefault(year, value) != value:
+                msg = f"{where}: {year} 全国 is printed twice"
+                raise ValueError(msg)
+    return cells, national
+
+
+_T2_TITLE = "第2表都道府県、年齢(5歳階級)、男女別人口-総人口、日本人人口"
+_T2_BLOCK = "総人口男女計"
+
+
+def _pref_t2(sheets: Mapping[str, Rows], key: str) -> tuple[_PrefCells, _PrefNational]:
+    found = [(name, rows) for name, rows in sheets.items() if rows]
+    if len(found) != 1:
+        msg = f"{key}: {len(found)} non-empty sheets (expected 1)"
+        raise ValueError(msg)
+    name, rows = found[0]
+    where = f"{key} {name}"
+    year = PREF_FILES[key].years[0]
+    # 人口区分 × 性別ごとに表題から始まるブロックが並ぶ（表題は 2 つのセルに分かれている）。
+    titles = [
+        (i, text)
+        for i, r in enumerate(rows)
+        if (text := "".join(_nfkc(c) for c in r)).startswith("第2表")
+    ]
+    if not titles or any(
+        not text.startswith(f"{_T2_TITLE}({year}年10月1日現在)") for _, text in titles
+    ):
+        msg = f"{where}: the table is not 第２表 都道府県、年齢、男女別人口（{year}年10月1日現在）"
+        raise ValueError(msg)
+    starts = [i for i, _ in titles]
+    blocks = [
+        (b, e)
+        for b, e in zip(starts, [*starts[1:], len(rows)], strict=True)
+        if any(_nfkc(c) == _T2_BLOCK for r in rows[b:e] for c in r)
+    ]
+    if len(blocks) != 1:
+        msg = f"{where}: {len(blocks)} blocks for 総人口・男女計 (expected 1)"
+        raise ValueError(msg)
+    block = rows[blocks[0][0] : blocks[0][1]]
+    value_cols = {j for r in block for j, c in enumerate(r) if _squash(c) == "総数"}
+    label_cols = {j for r in block for j, c in enumerate(r) if _squash(c) == "都道府県"}
+    if len(value_cols) != 1 or len(label_cols) != 1:
+        msg = f"{where}: header is not 都道府県 × 総数"
+        raise ValueError(msg)
+    col, at = value_cols.pop(), label_cols.pop()
+    cells: _PrefCells = {}
+    national: _PrefNational = {}
+    for r in block:
+        first, code, label = _squash(_cell(r, at)), _squash(_cell(r, at + 1)), _cell(r, at + 2)
+        if first == _NATIONAL and not code:
+            if year in national:
+                msg = f"{where}: {year} 全国 is printed twice"
+                raise ValueError(msg)
+            national[year] = _age_value(_cell(r, col), f"{where}: {year} 全国")
+        elif not first and re.match(r"^\d\d$", code):
+            unit = _pref_unit(code, label, where)
+            if (year, unit) in cells:
+                msg = f"{where}: {unit} is printed twice"
+                raise ValueError(msg)
+            cells[(year, unit)] = _age_value(_cell(r, col), f"{where}: {year} {unit}")
+        elif isinstance(_cell(r, col), int | float):
+            msg = f"{where}: a row of figures is neither 全国 nor a prefecture"
+            raise ValueError(msg)
+    return cells, national
+
+
+_PREF_LAYOUTS = {"t5long": _pref_t5long, "t5": _pref_t5, "t2": _pref_t2}
+
+
+def parse_pref(
+    key: str, sheets: Mapping[str, Rows]
+) -> tuple[list[dict[str, object]], dict[tuple[str, int], int]]:
+    """One file → (rows, national)。rows: 1 行 = 年 × 都道府県（``pref:NN``）の総人口・男女計
+    （千人）。national: (ファイル, 年) → 同じ表の全国の行の値。
+
+    検算: 読む年（``PREF_FILES[key].years``）がすべてあり、47 都道府県がちょうど揃う、コードと名称が
+    合う、都道府県の和 = 全国（``PREF_SUM_TOLERANCE`` まで）、同じ年が 2 シートにあれば一致。
+    """
+    if key not in PREF_FILES:
+        msg = f"{key}: not a file with population by prefecture"
+        raise ValueError(msg)
+    cells, national = _PREF_LAYOUTS[PREF_FILES[key].layout](sheets, key)
+    out: list[dict[str, object]] = []
+    for year in PREF_FILES[key].years:
+        missing = [u for u in _PREF_UNITS if (year, u) not in cells]
+        if missing or year not in national:
+            what = ", ".join(missing) if missing else "全国"
+            msg = f"{key}: {year}: no figure for {what}"
+            raise ValueError(msg)
+        summed = sum(cells[(year, u)] for u in _PREF_UNITS)
+        if abs(summed - national[year]) > PREF_SUM_TOLERANCE:
+            msg = f"{key}: {year}: 都道府県の和 {summed} != 全国 {national[year]}"
+            raise ValueError(msg)
+        for unit in _PREF_UNITS:
+            out.append(
+                {
+                    "iso3": "JPN",
+                    "year": year,
+                    "unit": unit,
+                    "population_thousand": cells[(year, unit)],
+                    "file": key,
+                    "source": SOURCE,
+                }
+            )
+    return out, {(key, year): national[year] for year in PREF_FILES[key].years}
+
+
+def merge_pref(rows: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
+    """全ファイルの ``parse_pref`` の行 → 年 × 都道府県ごとに 1 行（年・コード順）。
+
+    重複年（2020 年）は総人口の系列と同じ規則: ファイル間で一致しなければ止め（食い違う年・
+    都道府県・値をすべて挙げる）、一致すれば ``PREF_FILES`` で後のファイルの行を採る。
+    ``PREF_YEARS`` × 47 都道府県が揃わなければ止める。
+    """
+    order = {key: n for n, key in enumerate(PREF_FILES)}
+    best: dict[tuple[int, str], Mapping[str, object]] = {}
+    differing: dict[tuple[int, str], dict[str, object]] = {}
+    for r in sorted(rows, key=lambda r: order[str(r["file"])]):
+        at = (int(str(r["year"])), str(r["unit"]))
+        if at in best and best[at]["population_thousand"] != r["population_thousand"]:
+            seen = differing.setdefault(
+                at, {str(best[at]["file"]): best[at]["population_thousand"]}
+            )
+            seen[str(r["file"])] = r["population_thousand"]
+        best[at] = r
+    if differing:
+        shown = "; ".join(
+            f"{year} {unit}: " + " / ".join(f"{f} {v}" for f, v in differing[(year, unit)].items())
+            for year, unit in sorted(differing)
+        )
+        msg = f"都道府県別人口: files disagree on {len(differing)} 年 × 都道府県 ({shown})"
+        raise ValueError(msg)
+    missing = [(y, u) for y in PREF_YEARS for u in _PREF_UNITS if (y, u) not in best]
+    if missing or len(best) != len(PREF_YEARS) * len(_PREF_UNITS):
+        shown = ", ".join(f"{y} {u}" for y, u in missing[:5])
+        msg = f"都道府県別人口: {len(missing)} 年 × 都道府県 are missing ({shown} …)"
+        raise ValueError(msg)
+    return [dict(best[at]) for at in sorted(best)]
+
+
+def check_pref_national(
+    totals: Mapping[tuple[str, int], int], national: Sequence[Mapping[str, object]]
+) -> None:
+    """都道府県別の表の全国の行 = 総人口の年次系列（``parse`` の行、total・男女計）の同じ年。
+
+    ``PREF_YEARS`` の全年が両方にあり、一致しなければ止める（同じ年が複数ファイルにあれば、その
+    全部が一致すること）。
+    """
+    series: dict[int, set[object]] = {}
+    for r in national:
+        if (r["group"], r["sex"]) == ("total", "both"):
+            series.setdefault(int(str(r["year"])), set()).add(r["population_thousand"])
+    for year in PREF_YEARS:
+        mine = {v for (_, y), v in totals.items() if y == year}
+        theirs = series.get(year)
+        if len(mine) != 1 or theirs != mine:
+            shown = None if theirs is None else sorted(str(v) for v in theirs)
+            msg = f"都道府県別人口 {year}: 全国 {sorted(mine)} != 総人口の系列 {shown}"
+            raise ValueError(msg)
 
 
 # ---- mart rows for marts/crime_japan_panel -----------------------------------------------

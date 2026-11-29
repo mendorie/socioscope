@@ -320,6 +320,19 @@ def jinsui_pop(year: int, group: str = "total", sex: str = "both") -> int:
     return {"both": both, "male": both // 2, "female": both - both // 2}[sex]
 
 
+def pref_full(name: str) -> str:
+    """「青森」→「青森県」（表に印字される都道府県名）。"""
+    return name + {"北海道": "", "東京": "都", "京都": "府", "大阪": "府"}.get(name, "県")
+
+
+PREF_FULL: tuple[str, ...] = tuple(pref_full(name) for name in npa.PREFECTURES)
+
+
+def jinsui_pref_pops(year: int, group: str = "total", sex: str = "both") -> list[int]:
+    """47 都道府県の人口（千人）。和は jinsui_pop(year, group, sex) にちょうど等しい。"""
+    return spread(jinsui_pop(year, group, sex), 47)
+
+
 def jinsui_t1_sheet(
     years: range, *, era: bool = True, japanese_from: int = 0, okinawa: bool = False
 ) -> Rows:
@@ -349,7 +362,7 @@ def jinsui_t1_sheet(
 
 
 def jinsui_t5_sheet(years: range) -> Rows:
-    """各年版 第 5 表（都道府県、男女別人口）。全国と 1 県だけ。"""
+    """各年版 第 5 表（都道府県、男女別人口）。全国と 47 都道府県 × 人口区分 × 性別。"""
     rows: Rows = [
         [],
         [],
@@ -362,11 +375,11 @@ def jinsui_t5_sheet(years: range) -> Rows:
     rows.append([None] * 7 + head + [f"{y}年" for y in years])
     for jp, group in (("総人口", "total"), ("日本人人口", "japanese")):
         for sex_jp, sex in (("男女計", "both"), ("男", "male"), ("女", "female")):
-            for code, area, div in (("00000", "全国", 1), ("01000", "北海道　　　　", 20)):
-                values = [jinsui_pop(y, group, sex) // div for y in years]
+            by_year = [[jinsui_pop(y, group, sex), *jinsui_pref_pops(y, group, sex)] for y in years]
+            for n, area in enumerate(["全国", *(f"{name}　　　　" for name in PREF_FULL)]):
                 rows.append(
-                    ["00500", " ", "01 ", "01", None, None, None, jp, sex_jp, code, area]
-                    + ["人口", "千人", *values]
+                    ["00500", " ", "01 ", "01", None, None, None, jp, sex_jp, f"{n:02d}000", area]
+                    + ["人口", "千人", *(values[n] for values in by_year)]
                 )
     rows.append([None] * 7 + ["注）2020年10月1日現在は総務省統計局「国勢調査」"])
     return rows
@@ -538,6 +551,7 @@ def jfx() -> SimpleNamespace:
         t4_sheet=jinsui_t4_sheet,
         db_sheet=jinsui_db_sheet,
         age_books=jinsui_age_books,
+        pref_books=jinsui_pref_books,
     )
 
 
@@ -726,6 +740,7 @@ def zfx() -> SimpleNamespace:
         age_wide_sheet=zairyu_age_wide_sheet,
         age_long_sheet=zairyu_age_long_sheet,
         age_books=zairyu_age_books,
+        pref_books=zairyu_pref_books,
     )
 
 
@@ -813,4 +828,220 @@ def sfx() -> SimpleNamespace:
         rows=sotai_rows,
         csv=sotai_csv,
         NEW_FROM=SOTAI_NEW_FROM,
+    )
+
+
+# ---- e-Stat 人口推計 都道府県別 総人口（実ファイルの様式、値は合成）---------------------------
+
+JINSUI_PREF_SHEETS = ("総人口（2000年～2015年）", "総人口 (2015年～2020年)")
+_WAREKI = {y: f"平成{y - 1988}年" for y in range(2000, 2019)}
+
+
+def jinsui_t5long_sheet(years: range, *, era: bool, group: str = "total") -> Rows:
+    """長期時系列 第 5 表（行 = 全国と 47 都道府県、列 = 年）。
+
+    era=True は 2000–2015 年のシート（和暦の行の下に西暦が数値で入る）、False は 2015–2020 年の
+    シート（「2015年」の文字列）。
+    """
+    span = "平成12年～27年" if era else "2015年～2020年"
+    cont = "" if group == "total" else "　（続き）"
+    title = (
+        f"第５表   都  道  府  県  別  人  口 (各年10月1日現在)－ 総人口，日本人（{span}）{cont}"
+    )
+    label = "　　　総  人  口" if group == "total" else " 　 日　本  人　人  口"
+    rows: Rows = [[title], [], ["Table 5.  Population by Prefectures"], [], ["(単位　千人)"], []]
+    rows.append([None, None, None, None, None, None, label])
+    lead: list[object] = ["都   道   府   県", None, None, None]
+    if era:
+        rows.append([*lead, *(_WAREKI[y] for y in years)])
+        rows.append([None, None, None, None, *years])
+    else:
+        rows.append(lead)
+        rows.append([None, None, None, None, *(f"{y}年" for y in years)])
+    rows.append(["Prefectures", None, None, None, *("1)" if y % 5 == 0 else None for y in years)])
+    by_year = [jinsui_pref_pops(y, group) for y in years]
+    rows.append(["全　　　国", None, None, "Japan", *(jinsui_pop(y, group) for y in years)])
+    for n, name in enumerate(PREF_FULL):
+        spaced = " ".join(name)  # 「北 海 道」「青 森 県」
+        rows.append([None, f"{n + 1:02d}", spaced, "X-ken", *(values[n] for values in by_year)])
+    rows += [[], ["*　補間補正人口である。"], ["注  1） 国勢調査による人口"], []]
+    rows.append(["* With intercensal adjustment."])
+    return rows
+
+
+def jinsui_t2_sheet(year: int = 2025) -> Rows:
+    """2025 年版 第 2 表（都道府県、年齢 5 歳階級、男女別人口）。人口区分 × 性別ごとに 1 ブロック。
+
+    年齢階級は 2 つに縮約（総数の列だけ読む）。
+    """
+    rows: Rows = [[None] * 12 + [1, 2, 3], [], []]
+    for jp, group in (("総　人　口", "total"), ("日 本 人 人 口", "japanese")):
+        for sex_jp, sex in (("男　女　計", "both"), ("男", "male"), ("女", "female")):
+            cont = "" if (group, sex) == ("total", "both") else "（続き）"
+            rows.append(
+                [None] * 13
+                + ["第２表   都  道  府  県 、年  齢　（５  歳  階  級）、"]
+                + [f"男  女  別  人  口－総人口、日本人人口（{year}年10月１日現在）{cont}"]
+            )
+            rows.append([None] * 13 + ["Table 2.   Population by Age (Five-Year Groups) and Sex"])
+            rows += [[], [None] * 7 + ["（単位  千人）"], []]
+            rows.append([None] * 13 + [f"{jp}　　　　{sex_jp}", "Total population"])
+            rows.append([None] * 7 + ["都     道     府     県"])
+            rows.append([])
+            rows.append([None] * 12 + ["総    数", "0～4歳", "5歳以上"])
+            rows.append([None] * 7 + ["Prefectures"])
+            rows.append([None] * 12 + ["Total", "years old", "and over"])
+            lead: list[object] = ["01000", "            ", "01          ", "01", None, None, None]
+            total = jinsui_pop(year, group, sex)
+            rows.append([*lead, "全国　　　　　", None, None, None, "Japan", total, 1, total - 1])
+            for n, v in enumerate(jinsui_pref_pops(year, group, sex)):
+                name = f"{PREF_FULL[n]}　　　　"
+                rows.append([*lead, None, f"{n + 1:02d}", name, None, "X-ken", v, 1, v - 1])
+            rows += [[], []]
+            rows.append(
+                [None] * 8 + ["  注)  令和７年国勢調査（不詳補完値）の年齢不詳を更にあん分した人口"]
+            )
+            rows.append([])
+    return rows
+
+
+def jinsui_pref_books() -> dict[str, dict[str, Rows]]:
+    """key -> sheets, for the three files in ``jinsui.PREF_FILES``（2012–2025 年）."""
+    return {
+        "t5_2000_2020": {
+            JINSUI_PREF_SHEETS[0]: jinsui_t5long_sheet(range(2000, 2016), era=True),
+            "日本人人口（2000年～2015年）": jinsui_t5long_sheet(
+                range(2000, 2016), era=True, group="japanese"
+            ),
+            JINSUI_PREF_SHEETS[1]: jinsui_t5long_sheet(range(2015, 2021), era=False),
+            "日本人人口 (2015年～2020年)": jinsui_t5long_sheet(
+                range(2015, 2021), era=False, group="japanese"
+            ),
+        },
+        "t5_2020_2024": {"第５表": jinsui_t5_sheet(range(2020, 2025))},
+        "t2_2025": {"第２表": jinsui_t2_sheet(2025)},
+    }
+
+
+# ---- e-Stat 在留外国人統計 都道府県別（実ファイルの様式、値は合成）-----------------------------
+
+ZAIRYU_PREF_UNKNOWN = 5  # 「未定・不詳」の人数
+
+
+def zairyu_pref_counts(year: int) -> list[int]:
+    """47 都道府県の在留外国人数。未定・不詳を足すと zairyu_total(year)（第 1 表の総数）。"""
+    return spread(zairyu_total(year) - ZAIRYU_PREF_UNKNOWN, 47)
+
+
+def zairyu_pref_wide_sheet(year: int, *, name_col: bool, suffix: bool = True) -> dict[str, Rows]:
+    """2012–2020 年末の第 4 表（1 行 = 都道府県、列 = 総数・地域・国籍）。
+
+    name_col=True は 2018 年末までの様式（都道府県名が 2 列目、「青          森」と空白入りで
+    「県」なし）、False は 2019 年末から（1 列目）。suffix=False は 2019 年末（「青森」）、True は
+    2020 年末（「青森県」）。
+    """
+    pad: list[object] = [None] if name_col else []
+    counts = zairyu_pref_counts(year)
+    title = "第４表　都道府県別　国籍・地域別　在留外国人"
+    rows: Rows = [[], [*pad, title], []]
+    rows.append(["都 道 府 県" if name_col else None, *pad, "総数", "アジア", "某国"])
+    total = sum(counts) + ZAIRYU_PREF_UNKNOWN
+    rows.append(["総          数" if name_col else "総数", *pad, total, total - 47, 47])
+    for n, name in enumerate(npa.PREFECTURES):
+        if name_col:
+            label: list[object] = [None, name if name == "沖縄" else (" " * 4).join(name)]
+        else:
+            label = [PREF_FULL[n] if suffix else name]
+        rows.append([*label, counts[n], counts[n] - 1, 1])
+    unknown: list[object] = [None, "未定・不詳"] if name_col else ["未定・不詳"]
+    rows.append([*unknown, ZAIRYU_PREF_UNKNOWN, ZAIRYU_PREF_UNKNOWN, 0])
+    rows.append([])
+    return {f"{year % 100:02d}-12-04": rows}
+
+
+def zairyu_pref_city_sheet(year: int, *, plain: bool = False) -> dict[str, Rows]:
+    """2021 年末以降の市区町村別の表（コードが NN000 の行が都道府県）。
+
+    plain=False は 2021・2022 年末（列 = コード・名称・総数・主な国籍。先頭に「総数」の行、未定・
+    不詳はコードが空白）、True は 2023 年末（左に空の列、列 = コード・名称・在留外国人。総数の行は
+    無く、未定・不詳のコードは 48000）。
+    """
+    counts = zairyu_pref_counts(year)
+    lead: list[object] = [None] if plain else []
+    tail: list[object] = [] if plain else [1, 0]
+    rows: Rows = []
+    if plain:
+        rows.append(["Ａ　都道府県市区町村別　在留外国人"])
+        rows.append([None, "市区町村コード", "都道府県市区町村", "在留外国人"])
+    else:
+        rows.append(["第３表　市区町村別　国籍・地域別　在留外国人"])
+        rows.append(["市区町村コード", "都道府県市区町村", "総数", "中国", "ベトナム"])
+        rows.append([None, "総数", sum(counts) + ZAIRYU_PREF_UNKNOWN, *tail])
+    for n, name in enumerate(PREF_FULL):
+        code = f"{n + 1:02d}"
+        rows.append([*lead, f"{code}000", name, counts[n], *tail])
+        rows.append([*lead, f"{code}100", "某市", counts[n] - 2, *tail])
+        rows.append([*lead, f"{code}101", "某市某区", 1, *tail])
+        rows.append([*lead, f"{code}201", "某町", 2, *tail])
+    rows.append([*lead, "48000" if plain else "     ", "未定・不詳", ZAIRYU_PREF_UNKNOWN, *tail])
+    note = "（注）北方領土(歯舞群島、色丹島、国後島、択捉島)の村を除く。"
+    rows.append([*lead, note])
+    return {f"{year % 100:02d}-12-a" if plain else f"{year % 100:02d}-12-03-1": rows}
+
+
+ZAIRYU_TABLE_DATA_HEAD = ["国籍・地域", "在留資格", "性別", "年齢（５歳階級）", "年齢", "都道府県"]
+ZAIRYU_TABLE_DATA_HEAD += ["在留外国人数"]
+
+
+def zairyu_pref_table_data(year: int) -> dict[str, Rows]:
+    """2024 年末以降の「テーブルデータ」。ピボットのシート PVT（キャッシュ値。読まない）と、
+    1 行 = 国籍 × 在留資格 × 性別 × 年齢 × 都道府県のシート。行の順は都道府県順ではない。
+    """
+    counts = zairyu_pref_counts(year)
+    pvt: Rows = [["国籍・地域", "(すべて)"], [], ["都道府県", "合計 / 在留外国人数"]]
+    pvt += [[f"{n + 1:02d}：{name}", 999] for n, name in enumerate(PREF_FULL)]  # 古いキャッシュ
+    data: Rows = [list(ZAIRYU_TABLE_DATA_HEAD)]
+    cells = (
+        ("01_011：韓国", "35：永住者", "2:女", "17_80歳以上", "80歳以上"),
+        ("01_021：タイ", "36：日本人の配偶者等", "1:男", "01_０～４歳", "3歳"),
+        ("01_022：台湾", "34：特定活動", "3:その他", "09_40～44歳", "43歳"),
+    )
+    for k, cell in enumerate(cells):
+        for n in reversed(range(47)):
+            part = spread(counts[n], 3)[k]
+            data.append([*cell, f"{n + 1:02d}：{PREF_FULL[n]}", part])
+        data.append([*cell, "48：未定・不詳", spread(ZAIRYU_PREF_UNKNOWN, 3)[k]])
+    return {"PVT": pvt, f"令和{year - 2018}年12月末": data}
+
+
+def zairyu_pref_books() -> dict[int, dict[str, Rows]]:
+    """年 -> sheets。``zairyu.PREF_FILES`` の 14 年分を、実際の様式の切り替わりに合わせて作る。"""
+    out: dict[int, dict[str, Rows]] = {}
+    for year in range(2012, 2026):
+        if year <= 2020:
+            out[year] = zairyu_pref_wide_sheet(year, name_col=year <= 2018, suffix=year == 2020)
+        elif year <= 2023:
+            out[year] = zairyu_pref_city_sheet(year, plain=year == 2023)
+        else:
+            out[year] = zairyu_pref_table_data(year)
+    return out
+
+
+@pytest.fixture
+def pfx() -> SimpleNamespace:
+    """Builders for the prefecture tables of e-Stat 人口推計・在留外国人統計."""
+    return SimpleNamespace(
+        FULL=PREF_FULL,
+        pops=jinsui_pref_pops,
+        PREF_SHEETS=JINSUI_PREF_SHEETS,
+        t5long_sheet=jinsui_t5long_sheet,
+        t2_sheet=jinsui_t2_sheet,
+        jinsui_books=jinsui_pref_books,
+        UNKNOWN=ZAIRYU_PREF_UNKNOWN,
+        total_of=zairyu_total,
+        counts=zairyu_pref_counts,
+        wide_sheet=zairyu_pref_wide_sheet,
+        city_sheet=zairyu_pref_city_sheet,
+        table_data=zairyu_pref_table_data,
+        zairyu_books=zairyu_pref_books,
     )

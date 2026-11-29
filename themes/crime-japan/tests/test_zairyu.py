@@ -320,3 +320,252 @@ def test_age_rows_that_differ_from_the_year_end_total_are_rejected(zfx: SimpleNa
         zairyu.check_age_total(rows, national)
     with pytest.raises(ValueError, match="2023"):
         zairyu.check_age_total(rows, zairyu.parse(2024, zfx.books()[2024]))
+
+
+# ---- 都道府県別 在留外国人数（2012–2025 年末）------------------------------------------------
+
+
+def parse_pref(pfx: SimpleNamespace, fx: SimpleNamespace, year: int) -> list[dict[str, object]]:
+    sheets = pfx.zairyu_books()[year]
+    if zairyu.PREF_FILES[year].layout == "table_data":
+        return zairyu.parse_pref_table_data(year, fx.xlsx_bytes(sheets))
+    return zairyu.parse_pref(year, sheets)
+
+
+def test_prefecture_urls_and_raw_names() -> None:
+    assert zairyu.pref_years() == tuple(range(2012, 2026))
+    base = "https://www.e-stat.go.jp/stat-search/file-download?statInfId="
+    assert zairyu.pref_url(2012) == base + "000021315232&fileKind=0"
+    assert zairyu.pref_url(2020) == base + "000032104295&fileKind=4"
+    assert zairyu.pref_url(2021) == base + "000032213255&fileKind=0"
+    assert zairyu.pref_url(2023) == base + "000040186955&fileKind=0"
+    assert zairyu.pref_url(2025) == base + "000040472265&fileKind=0"
+    assert zairyu.pref_raw_name(2025) == "zairyu_pref_2025_12.xlsx"
+    assert [zairyu.PREF_FILES[y].layout for y in (2012, 2020, 2021, 2022, 2023, 2024, 2025)] == [
+        *["wide"] * 2,
+        *["city"] * 3,
+        *["table_data"] * 2,
+    ]
+    assert not set(f.stat_inf_id for f in zairyu.PREF_FILES.values()) & set(
+        f.stat_inf_id for f in (*zairyu.FILES.values(), *zairyu.AGE_FILES.values())
+    )
+
+
+@pytest.mark.parametrize("year", [2012, 2019, 2020, 2021, 2023, 2025])
+def test_every_prefecture_layout_gives_47_prefectures_and_the_unknown_row(
+    pfx: SimpleNamespace, fx: SimpleNamespace, year: int
+) -> None:
+    rows = parse_pref(pfx, fx, year)
+
+    assert tuple(rows[0]) == zairyu.PREF_COLUMNS
+    assert [r["unit"] for r in rows] == [f"pref:{n:02d}" for n in range(1, 48)] + ["unknown"]
+    assert [r["foreign_residents"] for r in rows] == [*pfx.counts(year), pfx.UNKNOWN]
+    assert {(r["iso3"], r["year"], r["as_of"], r["source"]) for r in rows} == {
+        ("JPN", year, f"{year}-12-31", "estat_zairyu")
+    }
+    assert {r["file"] for r in rows} == {zairyu.PREF_FILES[year].stat_inf_id}
+    assert sum(int(str(r["foreign_residents"])) for r in rows) == pfx.total_of(year)
+
+
+def test_prefecture_parse_is_deterministic(pfx: SimpleNamespace, fx: SimpleNamespace) -> None:
+    assert parse_pref(pfx, fx, 2025) == parse_pref(pfx, fx, 2025)
+    assert parse_pref(pfx, fx, 2021) == parse_pref(pfx, fx, 2021)
+
+
+def only_rows(sheets: dict[str, list[list[object]]]) -> list[list[object]]:
+    return next(iter(sheets.values()))
+
+
+def test_a_wide_prefecture_table_whose_rows_do_not_add_up_is_rejected(
+    pfx: SimpleNamespace,
+) -> None:
+    sheets = pfx.wide_sheet(2015, name_col=True)
+    only_rows(sheets)[5][2] += 1  # 北海道
+
+    with pytest.raises(ValueError, match="総数"):
+        zairyu.parse_pref(2015, sheets)
+
+
+def test_a_wide_prefecture_table_with_a_missing_or_repeated_prefecture_is_rejected(
+    pfx: SimpleNamespace,
+) -> None:
+    missing = pfx.wide_sheet(2020, name_col=False)
+    del only_rows(missing)[6]  # 青森県
+    twice = pfx.wide_sheet(2020, name_col=False)
+    only_rows(twice)[6][0] = "北海道"
+
+    with pytest.raises(ValueError, match="pref:02"):
+        zairyu.parse_pref(2020, missing)
+    with pytest.raises(ValueError, match="twice"):
+        zairyu.parse_pref(2020, twice)
+
+
+def test_a_wide_prefecture_table_without_the_unknown_row_is_rejected(
+    pfx: SimpleNamespace,
+) -> None:
+    sheets = pfx.wide_sheet(2020, name_col=False)
+    rows = only_rows(sheets)
+    rows[4][1] -= pfx.UNKNOWN  # 総数は都道府県の和に合わせておく
+    del rows[5 + 47]
+
+    with pytest.raises(ValueError, match="未定・不詳"):
+        zairyu.parse_pref(2020, sheets)
+
+
+def test_a_wide_prefecture_table_with_an_unknown_row_label_is_rejected(
+    pfx: SimpleNamespace,
+) -> None:
+    sheets = pfx.wide_sheet(2020, name_col=False)
+    only_rows(sheets)[10][0] = "関東"
+
+    with pytest.raises(ValueError, match="prefecture"):
+        zairyu.parse_pref(2020, sheets)
+
+
+def test_a_prefecture_table_of_another_year_or_title_is_rejected(pfx: SimpleNamespace) -> None:
+    retitled = pfx.wide_sheet(2020, name_col=False)
+    only_rows(retitled)[1][0] = "第４表　都道府県別　在留資格別　在留外国人"
+    city = pfx.city_sheet(2021)
+    only_rows(city)[0][0] = "第３表　市区町村別　在留資格別　在留外国人"
+
+    with pytest.raises(ValueError, match="2019"):
+        zairyu.parse_pref(2019, pfx.wide_sheet(2020, name_col=False))
+    with pytest.raises(ValueError, match="title"):
+        zairyu.parse_pref(2020, retitled)
+    with pytest.raises(ValueError, match="2022"):
+        zairyu.parse_pref(2022, pfx.city_sheet(2021))
+    with pytest.raises(ValueError, match="title"):
+        zairyu.parse_pref(2021, city)
+    with pytest.raises(ValueError, match="2020"):  # 様式が年に合わない
+        zairyu.parse_pref(2020, pfx.city_sheet(2020))
+
+
+def test_a_missing_figure_in_a_prefecture_row_is_rejected(pfx: SimpleNamespace) -> None:
+    wide = pfx.wide_sheet(2020, name_col=False)
+    only_rows(wide)[7][1] = "-"
+    city = pfx.city_sheet(2023, plain=True)
+    only_rows(city)[2][3] = None
+
+    with pytest.raises(ValueError, match="non-integer"):
+        zairyu.parse_pref(2020, wide)
+    with pytest.raises(ValueError, match="non-integer"):
+        zairyu.parse_pref(2023, city)
+
+
+def test_a_city_table_reads_only_the_prefecture_rows(pfx: SimpleNamespace) -> None:
+    sheets = pfx.city_sheet(2022)
+    rows = only_rows(sheets)
+    rows[4][2] += 1_000  # 某市（北海道）: 市区町村の行は読まない
+
+    assert zairyu.parse_pref(2022, sheets) == zairyu.parse_pref(2022, pfx.city_sheet(2022))
+
+
+def test_a_city_table_whose_prefectures_do_not_add_up_to_its_total_is_rejected(
+    pfx: SimpleNamespace,
+) -> None:
+    sheets = pfx.city_sheet(2021)
+    only_rows(sheets)[3][2] += 1  # 北海道
+
+    with pytest.raises(ValueError, match="総数"):
+        zairyu.parse_pref(2021, sheets)
+
+
+def test_a_city_table_whose_code_and_name_disagree_is_rejected(pfx: SimpleNamespace) -> None:
+    sheets = pfx.city_sheet(2023, plain=True)
+    only_rows(sheets)[2][2] = "青森県"  # コードは 01000
+
+    with pytest.raises(ValueError, match="01000"):
+        zairyu.parse_pref(2023, sheets)
+
+
+def test_a_city_table_with_an_unreadable_row_or_header_is_rejected(pfx: SimpleNamespace) -> None:
+    odd = pfx.city_sheet(2023, plain=True)
+    only_rows(odd)[5][1] = "合計"
+    header = pfx.city_sheet(2023, plain=True)
+    only_rows(header)[1][3] = "中国"
+    missing = pfx.city_sheet(2023, plain=True)
+    del only_rows(missing)[2 + 4 * 46]  # 沖縄県
+
+    with pytest.raises(ValueError, match="合計"):
+        zairyu.parse_pref(2023, odd)
+    with pytest.raises(ValueError, match="header"):
+        zairyu.parse_pref(2023, header)
+    with pytest.raises(ValueError, match="pref:47"):
+        zairyu.parse_pref(2023, missing)
+
+
+def test_table_data_is_summed_from_the_data_sheet_not_the_pivot(
+    pfx: SimpleNamespace, fx: SimpleNamespace
+) -> None:
+    sheets = pfx.table_data(2024)
+    assert sheets["PVT"][3] == ["01：北海道", 999]  # ピボットのキャッシュ値は実データと違う
+
+    rows = zairyu.parse_pref_table_data(2024, fx.xlsx_bytes(sheets))
+
+    assert rows[0]["unit"] == "pref:01" and rows[0]["foreign_residents"] == pfx.counts(2024)[0]
+
+
+def test_table_data_of_another_year_or_with_other_sheets_is_rejected(
+    pfx: SimpleNamespace, fx: SimpleNamespace
+) -> None:
+    extra = {**pfx.table_data(2025), "令和6年12月末": [["x"]]}
+    no_data = {"PVT": pfx.table_data(2025)["PVT"]}
+
+    with pytest.raises(ValueError, match="2024"):
+        zairyu.parse_pref_table_data(2024, fx.xlsx_bytes(pfx.table_data(2025)))
+    with pytest.raises(ValueError, match="sheets"):
+        zairyu.parse_pref_table_data(2025, fx.xlsx_bytes(extra))
+    with pytest.raises(ValueError, match="sheets"):
+        zairyu.parse_pref_table_data(2025, fx.xlsx_bytes(no_data))
+    with pytest.raises(ValueError, match="xlsx"):
+        zairyu.parse_pref_table_data(2025, b"PK not a workbook")
+
+
+def test_table_data_with_a_changed_header_or_bad_row_is_rejected(
+    pfx: SimpleNamespace, fx: SimpleNamespace
+) -> None:
+    name = "令和7年12月末"
+    header = pfx.table_data(2025)
+    header[name][0][5], header[name][0][4] = header[name][0][4], header[name][0][5]
+    label = pfx.table_data(2025)
+    label[name][3][5] = "99：外国"
+    value = pfx.table_data(2025)
+    value[name][3][6] = "…"
+    short = pfx.table_data(2025)
+    short[name] = [r for r in short[name] if r[5] != "47：沖縄県"]
+    no_unknown = pfx.table_data(2025)
+    no_unknown[name] = [r for r in no_unknown[name] if r[5] != "48：未定・不詳"]
+
+    with pytest.raises(ValueError, match="header"):
+        zairyu.parse_pref_table_data(2025, fx.xlsx_bytes(header))
+    with pytest.raises(ValueError, match="prefecture"):
+        zairyu.parse_pref_table_data(2025, fx.xlsx_bytes(label))
+    with pytest.raises(ValueError, match="non-integer"):
+        zairyu.parse_pref_table_data(2025, fx.xlsx_bytes(value))
+    with pytest.raises(ValueError, match="pref:47"):
+        zairyu.parse_pref_table_data(2025, fx.xlsx_bytes(short))
+    with pytest.raises(ValueError, match="未定・不詳"):
+        zairyu.parse_pref_table_data(2025, fx.xlsx_bytes(no_unknown))
+
+
+def test_table_data_parse_is_not_defined_for_the_other_layouts(
+    pfx: SimpleNamespace, fx: SimpleNamespace
+) -> None:
+    with pytest.raises(ValueError, match="2020"):
+        zairyu.parse_pref_table_data(2020, fx.xlsx_bytes(pfx.zairyu_books()[2020]))
+    with pytest.raises(ValueError, match="2025"):
+        zairyu.parse_pref(2025, pfx.table_data(2025))
+
+
+def test_prefecture_rows_match_the_year_end_total(
+    pfx: SimpleNamespace, zfx: SimpleNamespace
+) -> None:
+    rows = zairyu.parse_pref(2020, pfx.zairyu_books()[2020])
+    national = zairyu.parse(2020, zfx.books()[2020])
+
+    zairyu.check_pref_total(rows, national)  # does not raise
+
+    with pytest.raises(ValueError, match="2020"):
+        zairyu.check_pref_total(rows[:-1], national)  # 未定・不詳を落とすと合わない
+    with pytest.raises(ValueError, match="2019"):
+        zairyu.check_pref_total(rows, zairyu.parse(2019, zfx.books()[2019]))

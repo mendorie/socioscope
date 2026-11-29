@@ -333,11 +333,13 @@ def _mart_moj(
 JINSUI_TABLE = "staged/estat/jinsui_national"
 # 年齢（各歳）× 男女別の総人口、2016–2025 年。staged だけ（mart は読まない）。
 JINSUI_AGE_TABLE = "staged/estat/jinsui_age"
+# 都道府県別の総人口、2012–2025 年（H5 のパネルの分母）。staged だけ（mart は読まない）。
+JINSUI_PREF_TABLE = "staged/estat/jinsui_pref"
 
 
 def _jinsui_keys() -> tuple[str, ...]:
-    """Every file of the source once (the 2025 file serves both tables)."""
-    return tuple(dict.fromkeys((*jinsui.tables(), *jinsui.age_tables())))
+    """Every file of the source once (t1_2025 and t5_2020_2024 each serve two tables)."""
+    return tuple(dict.fromkeys((*jinsui.tables(), *jinsui.age_tables(), *jinsui.pref_tables())))
 
 
 def _fetch_jinsui(
@@ -397,7 +399,9 @@ def _stage_jinsui(
     if complete:
         ctx.tables.write_table(JINSUI_TABLE, rows)
         written.append(JINSUI_TABLE)
-    return _stage_jinsui_age(ctx, rows if complete else [], written, skipped)
+    national = rows if complete else []
+    written, skipped = _stage_jinsui_age(ctx, national, written, skipped)
+    return _stage_jinsui_pref(ctx, national, written, skipped)
 
 
 def _stage_jinsui_age(
@@ -435,6 +439,43 @@ def _stage_jinsui_age(
     return written, skipped
 
 
+def _stage_jinsui_pref(
+    ctx: Context, national: list[dict[str, object]], written: list[str], skipped: list[str]
+) -> tuple[list[str], list[str]]:
+    """都道府県別の総人口。全ファイルが読め、重複年がファイル間で一致し、全国の行が総人口の系列
+    （*national*）と一致したときだけ書く。"""
+    rows: list[dict[str, object]] = []
+    totals: dict[tuple[str, int], int] = {}
+    complete = True
+    for key in jinsui.pref_tables():
+        name = jinsui.raw_name(key)
+        payload = ctx.raw.get(theme=THEME, source=jinsui.SOURCE, name=name)
+        if payload is None:
+            if f"{name}: raw missing (run fetch)" not in skipped:  # shared with the national table
+                skipped.append(f"{name}: raw missing (run fetch)")
+            complete = False
+            continue
+        try:
+            new_rows, new_totals = jinsui.parse_pref(key, npa.workbook_sheets(payload, "xlsx"))
+        except ValueError as e:
+            skipped.append(f"{name}: layout not recognised ({e})")
+            complete = False
+            continue
+        rows += new_rows
+        totals |= new_totals
+    if not complete:
+        return written, skipped
+    try:
+        merged = jinsui.merge_pref(rows)
+        jinsui.check_pref_national(totals, national)
+    except ValueError as e:
+        skipped.append(f"{JINSUI_PREF_TABLE}: check failed, not written ({e})")
+        return written, skipped
+    ctx.tables.write_table(JINSUI_PREF_TABLE, merged)
+    written.append(JINSUI_PREF_TABLE)
+    return written, skipped
+
+
 def _mart_jinsui(
     ctx: Context, rows: list[dict[str, object]], skipped: list[str], notes: list[str]
 ) -> tuple[list[dict[str, object]], list[str], list[str]]:
@@ -456,6 +497,8 @@ def _mart_jinsui(
 ZAIRYU_TABLE = "staged/estat/zairyu_national"
 # 年齢 × 男女別の在留外国人（総数の行）、2016–2025 年末。staged だけ（mart は読まない）。
 ZAIRYU_AGE_TABLE = "staged/estat/zairyu_age"
+# 都道府県別の在留外国人数、2012–2025 年末（H5 のパネル）。staged だけ（mart は読まない）。
+ZAIRYU_PREF_TABLE = "staged/estat/zairyu_pref"
 
 
 def _fetch_zairyu(
@@ -466,6 +509,7 @@ def _fetch_zairyu(
     kept: list[str] = []
     files = [(zairyu.url(y), zairyu.raw_name(y)) for y in zairyu.years()]
     files += [(zairyu.age_url(y), zairyu.age_raw_name(y)) for y in zairyu.age_years()]
+    files += [(zairyu.pref_url(y), zairyu.pref_raw_name(y)) for y in zairyu.pref_years()]
     for url, name in files:
         if ctx.raw.get(theme=THEME, source=zairyu.SOURCE, name=name) is not None:
             # A year-end table is published once: one download, not one per run.
@@ -538,6 +582,41 @@ def _stage_zairyu(
     if age_rows:
         ctx.tables.write_table(ZAIRYU_AGE_TABLE, age_rows)
         written.append(ZAIRYU_AGE_TABLE)
+    return _stage_zairyu_pref(ctx, national, written, skipped)
+
+
+def _stage_zairyu_pref(
+    ctx: Context, national: dict[int, dict[str, object]], written: list[str], skipped: list[str]
+) -> tuple[list[str], list[str]]:
+    """都道府県別: 年ごとに、都道府県 ＋ 未定・不詳の和が第 1 表の総数と一致した年だけ書く。"""
+    rows: list[dict[str, object]] = []
+    for year in zairyu.pref_years():
+        name = zairyu.pref_raw_name(year)
+        payload = ctx.raw.get(theme=THEME, source=zairyu.SOURCE, name=name)
+        if payload is None:
+            skipped.append(f"{name}: raw missing (run fetch)")
+            continue
+        try:
+            if zairyu.PREF_FILES[year].layout == "table_data":
+                # 約 20 MB・47 万行: 全シートをメモリに載せず、データのシートを流し読みする。
+                new_rows = zairyu.parse_pref_table_data(year, payload)
+            else:
+                new_rows = zairyu.parse_pref(year, npa.workbook_sheets(payload, "xlsx"))
+        except ValueError as e:
+            skipped.append(f"{name}: layout not recognised ({e})")
+            continue
+        try:
+            if year not in national:
+                msg = f"no 第 1 表 total for {year} to compare with"
+                raise ValueError(msg)
+            zairyu.check_pref_total(new_rows, national[year])
+        except ValueError as e:
+            skipped.append(f"{name}: check failed, year not written ({e})")
+            continue
+        rows += new_rows
+    if rows:
+        ctx.tables.write_table(ZAIRYU_PREF_TABLE, rows)
+        written.append(ZAIRYU_PREF_TABLE)
     return written, skipped
 
 

@@ -20,12 +20,28 @@ Licence, URLs and what was checked in the real files: design/data-sources.md（e
 - wide（2016–2021 年末）: 列 = 総数（計・男・女）と各歳（男・女）〜「８０歳以上」。2016・2017 年末は
   「不詳」の列がある。
 - long（2022 年末以降）: 1 行 = 州 × 国籍・地域 × 年齢（5 歳階級）× 性別（計・男・女・その他）。
+
+都道府県別の在留外国人数（H5 の都道府県 × 年パネルの説明変数）は ``PREF_FILES`` の表から読む。
+年によって載っている表が違う:
+
+- wide（2012–2020 年末 第 4 表「都道府県別 国籍・地域別 在留外国人」）: 1 行 = 都道府県、総数の列。
+- city（2021 年末以降の市区町村別の表）: コードが ``NN000`` の行が都道府県。
+- table_data（2024 年末以降「在留外国人統計テーブルデータ」、約 20 MB）: 1 行 = 国籍 × 在留資格 ×
+  性別 × 年齢 × 都道府県。都道府県で合計する。ピボットのシート（キャッシュ値）は読まない。
+  このファイルだけはシート全体をメモリに載せず、``parse_pref_table_data`` が bytes から流し
+  読みする。
+
+どの様式も 47 都道府県と「未定・不詳」が 1 回ずつ。和は第 1 表の総数と照合する
+（``check_pref_total``）。
 """
 
+import io
 import re
 import unicodedata
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+
+from theme_crime_japan import npa
 
 SOURCE = "estat_zairyu"
 LICENSE = (
@@ -85,6 +101,42 @@ AGE_COLUMNS: tuple[str, ...] = (
 )
 AGE_UNKNOWN = "unknown"
 
+
+@dataclass(frozen=True)
+class PrefFile:
+    stat_inf_id: str
+    file_kind: int
+    layout: str  # wide / city / table_data
+
+
+# 年末（12 月末）の都道府県別の数が取れる表。2026-11-29 に取得して検算を通したもの。
+PREF_FILES: dict[int, PrefFile] = {
+    2012: PrefFile("000021315232", 0, "wide"),
+    2013: PrefFile("000024395141", 0, "wide"),
+    2014: PrefFile("000029226529", 0, "wide"),
+    2015: PrefFile("000031399580", 0, "wide"),
+    2016: PrefFile("000031559330", 0, "wide"),
+    2017: PrefFile("000031669229", 0, "wide"),
+    2018: PrefFile("000031832814", 0, "wide"),
+    2019: PrefFile("000031964919", 0, "wide"),
+    2020: PrefFile("000032104295", 4, "wide"),
+    2021: PrefFile("000032213255", 0, "city"),
+    2022: PrefFile("000040068661", 0, "city"),
+    2023: PrefFile("000040186955", 0, "city"),
+    2024: PrefFile("000040292372", 0, "table_data"),
+    2025: PrefFile("000040472265", 0, "table_data"),
+}
+PREF_COLUMNS: tuple[str, ...] = (
+    "iso3",
+    "year",
+    "as_of",
+    "unit",  # pref:<2 桁コード> / unknown（未定・不詳）
+    "foreign_residents",
+    "file",
+    "source",
+)
+PREF_UNKNOWN = "unknown"
+
 _REGIONS_WIDE = ("アジア", "ヨーロッパ", "アフリカ", "北米", "南米", "オセアニア", "無国籍")
 _REGIONS_LONG = (
     "アジア",
@@ -125,6 +177,19 @@ def age_url(year: int) -> str:
 
 def age_raw_name(year: int) -> str:
     return f"zairyu_age_{year}_12.xlsx"
+
+
+def pref_years() -> tuple[int, ...]:
+    return tuple(PREF_FILES)
+
+
+def pref_url(year: int) -> str:
+    f = PREF_FILES[year]
+    return f"{BASE}?statInfId={f.stat_inf_id}&fileKind={f.file_kind}"
+
+
+def pref_raw_name(year: int) -> str:
+    return f"zairyu_pref_{year}_12.xlsx"
 
 
 # ---- helpers ---------------------------------------------------------------------------
@@ -492,6 +557,253 @@ def check_age_total(age: Sequence[Mapping[str, object]], national: Mapping[str, 
         msg = (
             f"在留外国人 年齢別 {sorted(years)}: 年齢 × 性別の和 {summed} != 第 1 表の総数 "
             f"{national['foreign_residents']}（{national['year']} 年末）"
+        )
+        raise ValueError(msg)
+
+
+# ---- 都道府県別 ---------------------------------------------------------------------------
+
+_UNKNOWN_LABEL = "未定・不詳"
+_PREF_UNITS: tuple[str, ...] = tuple(f"pref:{n:02d}" for n in range(1, len(npa.PREFECTURES) + 1))
+_UNKNOWN_CODE = f"{len(npa.PREFECTURES) + 1:02d}"  # 「48」: 都道府県の次のコードが未定・不詳
+
+
+def _put_pref(counts: dict[str, int], unit: str, value: int, where: str) -> None:
+    if unit in counts:
+        msg = f"{where}: {unit} appears twice"
+        raise ValueError(msg)
+    counts[unit] = value
+
+
+def _pref_rows(
+    year: int, counts: Mapping[str, int], total: int | None, where: str
+) -> list[dict[str, object]]:
+    """検算（47 都道府県と未定・不詳が揃う、和 = 表の総数）をして staged の行にする。"""
+    missing = [u for u in _PREF_UNITS if u not in counts]
+    if missing:
+        msg = f"{where}: no row for {', '.join(missing)}"
+        raise ValueError(msg)
+    if PREF_UNKNOWN not in counts:
+        msg = f"{where}: no {_UNKNOWN_LABEL} row"
+        raise ValueError(msg)
+    summed = sum(counts.values())
+    if total is not None and summed != total:
+        msg = f"{where}: 総数 {total} != 都道府県 + {_UNKNOWN_LABEL} の和 {summed}"
+        raise ValueError(msg)
+    return [
+        {
+            "iso3": "JPN",
+            "year": year,
+            "as_of": f"{year}-12-31",
+            "unit": unit,
+            "foreign_residents": counts[unit],
+            "file": PREF_FILES[year].stat_inf_id,
+            "source": SOURCE,
+        }
+        for unit in (*_PREF_UNITS, PREF_UNKNOWN)
+    ]
+
+
+_PREF_WIDE_SHEET = re.compile(r"^(\d\d)-12-04")
+_PREF_WIDE_TITLE = "第4表都道府県別国籍・地域別在留外国人"
+
+
+def _pref_wide(name: str, rows: Rows, year: int) -> tuple[dict[str, int], int | None]:
+    where = f"{year} {name}"
+    m = _PREF_WIDE_SHEET.match(name)
+    if not m or 2000 + int(m.group(1)) != year:
+        msg = f"{where}: the sheet is not the {year} 年 12 月末 第 4 表"
+        raise ValueError(msg)
+    if not any(_nfkc(c) == _PREF_WIDE_TITLE for r in rows[:4] for c in r):
+        msg = f"{where}: title is not 第４表 都道府県別 国籍・地域別 在留外国人"
+        raise ValueError(msg)
+    t = next((i for i, r in enumerate(rows) if _squash(_cell(r, 0)) == _TOTAL), None)
+    if t is None:
+        msg = f"{where}: 総数 row not found"
+        raise ValueError(msg)
+    columns = {j for r in rows[:t] for j, c in enumerate(r) if _squash(c) == _TOTAL}
+    if len(columns) != 1:
+        msg = f"{where}: header has {len(columns)} 総数 columns (expected 1)"
+        raise ValueError(msg)
+    col = columns.pop()
+    total = _int(_cell(rows[t], col), f"{where}: 総数")
+    counts: dict[str, int] = {}
+    for r in rows[t + 1 :]:
+        # 都道府県名は総数の列より左（2018 年末までは 2 列目、2019 年末からは 1 列目）。
+        labels = [_squash(c) for c in r[:col] if _squash(c)]
+        if not labels and not any(c is not None for c in r):
+            continue
+        if len(labels) != 1:
+            msg = f"{where}: a row has {len(labels)} labels (expected 1): {labels}"
+            raise ValueError(msg)
+        unit = PREF_UNKNOWN if labels[0] == _UNKNOWN_LABEL else npa.prefecture_unit(labels[0])
+        _put_pref(counts, unit, _int(_cell(r, col), f"{where}: {labels[0]}"), where)
+    return counts, total
+
+
+_PREF_CITY_SHEET = re.compile(r"^(\d\d)-12-")
+# 表題（NFKC・空白なし）と、都道府県の数が入る列の見出し。
+_PREF_CITY_TITLES: dict[str, str] = {
+    "第3表市区町村別国籍・地域別在留外国人": "総数",  # 2021・2022 年末
+    "A都道府県市区町村別在留外国人": "在留外国人",  # 2023 年末
+}
+_PREF_CITY_HEAD = ("市区町村コード", "都道府県市区町村")
+
+
+def _pref_city(name: str, rows: Rows, year: int) -> tuple[dict[str, int], int | None]:
+    where = f"{year} {name}"
+    m = _PREF_CITY_SHEET.match(name)
+    if not m or 2000 + int(m.group(1)) != year:
+        msg = f"{where}: the sheet is not a {year} 年 12 月末 table"
+        raise ValueError(msg)
+    titles = [_nfkc(c) for r in rows[:4] for c in r if _nfkc(c) in _PREF_CITY_TITLES]
+    if len(titles) != 1:
+        msg = f"{where}: title is not a 市区町村別 在留外国人 table"
+        raise ValueError(msg)
+    found = [
+        (i, j)
+        for i, r in enumerate(rows[:6])
+        for j, c in enumerate(r)
+        if _squash(c) == "市区町村コード"
+    ]
+    if len(found) != 1:
+        msg = f"{where}: header row (市区町村コード) not found"
+        raise ValueError(msg)
+    h, code_col = found[0]
+    head = tuple(_squash(_cell(rows[h], code_col + n)) for n in range(3))
+    if head != (*_PREF_CITY_HEAD, _PREF_CITY_TITLES[titles[0]]):
+        msg = f"{where}: header columns changed ({head})"
+        raise ValueError(msg)
+    counts: dict[str, int] = {}
+    totals: list[int] = []
+    for r in rows[h + 1 :]:
+        code, label = _nfkc(_cell(r, code_col)), _squash(_cell(r, code_col + 1))
+        value = _cell(r, code_col + 2)
+        if not code and not label:
+            continue
+        if code.startswith("(注") and not label:
+            continue  # the note under the table sits in the code column
+        if not code and label == _TOTAL:
+            totals.append(_int(value, f"{where}: 総数"))
+        elif label == _UNKNOWN_LABEL and code in ("", f"{_UNKNOWN_CODE}000"):
+            # 2022 年末まではコードが空白、2023 年末は 48000。
+            _put_pref(counts, PREF_UNKNOWN, _int(value, f"{where}: {label}"), where)
+        elif re.match(r"^\d\d000$", code):
+            unit = f"pref:{code[:2]}"
+            try:
+                named = npa.prefecture_unit(label)
+            except ValueError:
+                named = ""
+            if named != unit:
+                msg = f"{where}: code {code} does not match the name {label!r}"
+                raise ValueError(msg)
+            _put_pref(counts, unit, _int(value, f"{where}: {label}"), where)
+        elif not re.match(r"^\d{5}$", code):
+            msg = f"{where}: unexpected row {code!r} {label!r}"
+            raise ValueError(msg)
+    if len(totals) > 1:
+        msg = f"{where}: {len(totals)} 総数 rows (expected at most 1)"
+        raise ValueError(msg)
+    return counts, totals[0] if totals else None
+
+
+_PREF_LAYOUTS = {"wide": _pref_wide, "city": _pref_city}
+
+
+def parse_pref(year: int, sheets: Mapping[str, Rows]) -> list[dict[str, object]]:
+    """One year-end file（wide / city 様式）→ 1 行 = 都道府県（``pref:NN``）＋ 未定・不詳。
+
+    検算: 47 都道府県と未定・不詳がちょうど 1 回ずつ、表に総数の行があれば 和 = 総数。
+    テーブルデータ（2024 年末以降）は ``parse_pref_table_data``。
+    """
+    layout = _PREF_LAYOUTS.get(PREF_FILES[year].layout)
+    found = [(name, rows) for name, rows in sheets.items() if rows]
+    if layout is None or len(found) != 1:
+        msg = f"{year}: not a single-sheet 都道府県別 table ({len(found)} non-empty sheets)"
+        raise ValueError(msg)
+    name, rows = found[0]
+    counts, total = layout(name, rows, year)
+    return _pref_rows(year, counts, total, f"{year} {name}")
+
+
+_TABLE_DATA_HEAD = (
+    "国籍・地域",
+    "在留資格",
+    "性別",
+    "年齢(5歳階級)",
+    "年齢",
+    "都道府県",
+    "在留外国人数",
+)
+_TABLE_DATA_PIVOT = "PVT"
+
+
+def _sum_table_data(rows: Iterable[Sequence[object]], where: str) -> dict[str, int]:
+    """テーブルデータの行（見出し＋ 国籍 × 在留資格 × 性別 × 年齢 × 都道府県）→ unit ごとの和。"""
+    it = iter(rows)
+    head = tuple(_nfkc(c) for c in next(it, ()))
+    if head != _TABLE_DATA_HEAD:
+        msg = f"{where}: header columns changed ({head})"
+        raise ValueError(msg)
+    pref_col, value_col = len(head) - 2, len(head) - 1
+    units: dict[object, str] = {}  # label as printed -> unit（47 万行あるので 1 回だけ正規化する）
+    counts: dict[str, int] = {}
+    for n, r in enumerate(it, start=2):
+        if not any(c is not None for c in r):
+            continue
+        label, value = _cell(r, pref_col), _cell(r, value_col)
+        unit = units.get(label)
+        if unit is None:
+            if _nfkc(label) == f"{_UNKNOWN_CODE}:{_UNKNOWN_LABEL}":
+                unit = PREF_UNKNOWN
+            else:
+                unit = npa.prefecture_unit(label)
+            units[label] = unit
+        # bool is an int: the type check is exact on purpose.
+        if type(value) is not int or value < 0:
+            msg = f"{where}: row {n}: non-integer cell {value!r}"
+            raise ValueError(msg)
+        counts[unit] = counts.get(unit, 0) + value
+    return counts
+
+
+def parse_pref_table_data(year: int, payload: bytes) -> list[dict[str, object]]:
+    """「在留外国人統計テーブルデータ」の xlsx（bytes）→ ``parse_pref`` と同じ行。
+
+    約 20 MB・47 万行あるので、データのシート（シート名 = 時点）だけを流し読みして都道府県で合計
+    する。ピボットのシート（PVT）は Excel が保存したキャッシュ値なので読まない。表に総数の行は無い
+    （和は ``check_pref_total`` で第 1 表と照合する）。
+    """
+    where = f"{year} テーブルデータ"
+    if PREF_FILES[year].layout != "table_data":
+        msg = f"{where}: the {year} 年末 file is not テーブルデータ"
+        raise ValueError(msg)
+    import openpyxl
+
+    try:
+        wb = openpyxl.load_workbook(io.BytesIO(payload), read_only=True, data_only=True)
+    except Exception as e:
+        msg = f"{where}: payload is not a readable xlsx"
+        raise ValueError(msg) from e
+    try:
+        names = [n for n in wb.sheetnames if n != _TABLE_DATA_PIVOT]
+        if len(names) != 1 or _period_year(names[0]) != year:
+            msg = f"{where}: sheets are {wb.sheetnames}, expected PVT and the {year} 年 12月末 data"
+            raise ValueError(msg)
+        counts = _sum_table_data(wb[names[0]].iter_rows(values_only=True), f"{where} {names[0]}")
+    finally:
+        wb.close()
+    return _pref_rows(year, counts, None, f"{where} {names[0]}")
+
+
+def check_pref_total(pref: Sequence[Mapping[str, object]], national: Mapping[str, object]) -> None:
+    """都道府県 ＋ 未定・不詳の和 = 第 1 表（``parse`` の行）の同じ年末の総数。違えば止める。"""
+    years = {int(str(r["year"])) for r in pref}
+    summed = sum(int(str(r["foreign_residents"])) for r in pref)
+    if years != {int(str(national["year"]))} or summed != national["foreign_residents"]:
+        msg = (
+            f"在留外国人 都道府県別 {sorted(years)}: 都道府県 + 未定・不詳の和 {summed} != "
+            f"第 1 表の総数 {national['foreign_residents']}（{national['year']} 年末）"
         )
         raise ValueError(msg)
 

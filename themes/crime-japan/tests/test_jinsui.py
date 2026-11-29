@@ -350,3 +350,218 @@ def test_age_totals_need_every_year_from_2016_to_2025(jfx: SimpleNamespace) -> N
     national = [r for r in parse_all(jfx) if r["year"] != 2023]
     with pytest.raises(ValueError, match="2023"):
         jinsui.check_age_totals(age_totals(jfx), national)
+
+
+# ---- 都道府県別 総人口（2012–2025 年）--------------------------------------------------------
+
+UNITS = [f"pref:{n:02d}" for n in range(1, 48)]
+
+
+def test_prefecture_files_urls_and_years() -> None:
+    assert jinsui.pref_tables() == ("t5_2000_2020", "t5_2020_2024", "t2_2025")
+    base = "https://www.e-stat.go.jp/stat-search/file-download?statInfId="
+    assert jinsui.url("t5_2000_2020") == base + "000013168605&fileKind=4"
+    assert jinsui.url("t2_2025") == base + "000040526975&fileKind=4"
+    assert jinsui.raw_name("t2_2025") == "t2_2025.xlsx"
+    # 2020–2024 年は総人口の系列と同じファイル（raw も 1 つ）
+    assert jinsui.PREF_FILES["t5_2020_2024"].stat_inf_id == jinsui.FILES["t5_2020_2024"].stat_inf_id
+    assert [jinsui.PREF_FILES[k].years for k in jinsui.pref_tables()] == [
+        tuple(range(2012, 2021)),
+        tuple(range(2020, 2025)),
+        (2025,),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("key", "years"),
+    [("t5_2000_2020", range(2012, 2021)), ("t5_2020_2024", range(2020, 2025)), ("t2_2025", [2025])],
+)
+def test_every_prefecture_layout_gives_47_prefectures_per_year(
+    pfx: SimpleNamespace, jfx: SimpleNamespace, key: str, years: range
+) -> None:
+    rows, totals = jinsui.parse_pref(key, pfx.jinsui_books()[key])
+
+    assert tuple(rows[0]) == jinsui.PREF_COLUMNS
+    assert [(r["year"], r["unit"]) for r in rows] == [(y, u) for y in years for u in UNITS]
+    for year in years:
+        got = [r["population_thousand"] for r in rows if r["year"] == year]
+        assert got == pfx.pops(year)
+    assert totals == {(key, y): jfx.pop(y) for y in years}
+    assert {(r["iso3"], r["file"], r["source"]) for r in rows} == {("JPN", key, "estat_jinsui")}
+
+
+def test_the_2025_prefecture_table_reads_only_total_population_of_both_sexes(
+    pfx: SimpleNamespace, jfx: SimpleNamespace
+) -> None:
+    rows, totals = jinsui.parse_pref("t2_2025", {"第２表": pfx.t2_sheet(2025)})
+
+    assert len(rows) == 47 and totals == {("t2_2025", 2025): jfx.pop(2025)}
+    assert rows[0]["population_thousand"] != pfx.pops(2025, "total", "male")[0]
+    assert rows[0]["population_thousand"] != pfx.pops(2025, "japanese")[0]
+
+
+def test_prefectures_may_differ_from_the_national_row_by_rounding_only(
+    pfx: SimpleNamespace,
+) -> None:
+    def book(delta: int) -> dict[str, list[list[object]]]:
+        sheets = pfx.jinsui_books()["t5_2020_2024"]
+        row = next(r for r in sheets["第５表"] if r[7:10] == ["総人口", "男女計", "13000"])
+        row[13 + 2] += delta  # 東京都 2022 年
+        return sheets
+
+    assert jinsui.PREF_SUM_TOLERANCE == 8
+    rows, _ = jinsui.parse_pref("t5_2020_2024", book(-jinsui.PREF_SUM_TOLERANCE))
+    assert len(rows) == 5 * 47
+    with pytest.raises(ValueError, match="2022.*全国"):
+        jinsui.parse_pref("t5_2020_2024", book(jinsui.PREF_SUM_TOLERANCE + 1))
+
+
+@pytest.mark.parametrize("key", ["t5_2000_2020", "t5_2020_2024", "t2_2025"])
+def test_a_missing_prefecture_is_rejected(pfx: SimpleNamespace, key: str) -> None:
+    sheets = pfx.jinsui_books()[key]
+    for name, rows in sheets.items():
+        sheets[name] = [r for r in rows if not any(str(c).startswith("沖") for c in r if c)]
+
+    with pytest.raises(ValueError, match="pref:47"):
+        jinsui.parse_pref(key, sheets)
+
+
+def test_a_prefecture_whose_code_and_name_disagree_is_rejected(pfx: SimpleNamespace) -> None:
+    long = pfx.jinsui_books()["t5_2000_2020"]
+    long[pfx.PREF_SHEETS[0]][11][1] = "02"  # 北 海 道
+    annual = pfx.jinsui_books()["t5_2020_2024"]
+    next(r for r in annual["第５表"] if r[7:10] == ["総人口", "男女計", "01000"])[10] = "青森県"
+    single = {"第２表": pfx.t2_sheet()}
+    next(r for r in single["第２表"] if len(r) > 8 and r[8] == "01")[9] = "青森県"
+
+    for key, sheets in (("t5_2000_2020", long), ("t5_2020_2024", annual), ("t2_2025", single)):
+        with pytest.raises(ValueError, match="does not match"):
+            jinsui.parse_pref(key, sheets)
+
+
+def test_the_two_sheets_of_the_long_prefecture_table_must_agree_on_2015(
+    pfx: SimpleNamespace,
+) -> None:
+    sheets = pfx.jinsui_books()["t5_2000_2020"]
+    sheets[pfx.PREF_SHEETS[1]][11][4] += 1  # 北海道 2015 年
+    sheets[pfx.PREF_SHEETS[1]][12][4] -= 1  # 青森県 2015 年（和は変えない）
+
+    with pytest.raises(ValueError, match="2015.*pref:01"):
+        jinsui.parse_pref("t5_2000_2020", sheets)
+
+
+def test_a_long_prefecture_table_without_its_sheets_years_or_title_is_rejected(
+    pfx: SimpleNamespace,
+) -> None:
+    books = pfx.jinsui_books()["t5_2000_2020"]
+    no_sheet = {k: v for k, v in books.items() if k != pfx.PREF_SHEETS[1]}
+    short = {**books, pfx.PREF_SHEETS[1]: pfx.t5long_sheet(range(2015, 2020), era=False)}
+    swapped = {**books, pfx.PREF_SHEETS[0]: books["日本人人口（2000年～2015年）"]}
+    gap = {**books, pfx.PREF_SHEETS[0]: pfx.t5long_sheet(range(2000, 2016), era=True)}
+    gap[pfx.PREF_SHEETS[0]][8][10] = 2005  # 2006 年の列
+
+    with pytest.raises(ValueError, match="not found"):
+        jinsui.parse_pref("t5_2000_2020", no_sheet)
+    with pytest.raises(ValueError, match="2020"):
+        jinsui.parse_pref("t5_2000_2020", short)
+    with pytest.raises(ValueError, match="title"):
+        jinsui.parse_pref("t5_2000_2020", swapped)
+    with pytest.raises(ValueError, match="consecutive"):
+        jinsui.parse_pref("t5_2000_2020", gap)
+
+
+def test_a_missing_figure_or_an_unknown_row_in_a_prefecture_table_is_rejected(
+    pfx: SimpleNamespace,
+) -> None:
+    long = pfx.jinsui_books()["t5_2000_2020"]
+    long[pfx.PREF_SHEETS[0]][20][16] = "－"  # 2012 年
+    odd = pfx.jinsui_books()["t5_2000_2020"]
+    odd[pfx.PREF_SHEETS[0]].insert(30, [None, "99", "某 県", "X", *[1] * 16])
+    single = {"第２表": pfx.t2_sheet()}
+    next(r for r in single["第２表"] if len(r) > 8 and r[8] == "05")[12] = None
+
+    with pytest.raises(ValueError, match="non-integer"):
+        jinsui.parse_pref("t5_2000_2020", long)
+    with pytest.raises(ValueError, match="prefecture"):
+        jinsui.parse_pref("t5_2000_2020", odd)
+    with pytest.raises(ValueError, match="non-integer"):
+        jinsui.parse_pref("t2_2025", single)
+
+
+def test_the_2025_prefecture_table_of_another_year_or_without_its_block_is_rejected(
+    pfx: SimpleNamespace,
+) -> None:
+    no_block = [r for r in pfx.t2_sheet() if "総　人　口　　　　男　女　計" not in r]
+
+    with pytest.raises(ValueError, match="2025年10月1日現在"):
+        jinsui.parse_pref("t2_2025", {"第２表": pfx.t2_sheet(2024)})
+    with pytest.raises(ValueError, match="総人口・男女計"):
+        jinsui.parse_pref("t2_2025", {"第２表": no_block})
+    with pytest.raises(ValueError, match="not a file"):
+        jinsui.parse_pref("t1_2025", {"第２表": pfx.t2_sheet()})
+
+
+def parse_all_pref(
+    pfx: SimpleNamespace,
+) -> tuple[list[dict[str, object]], dict[tuple[str, int], int]]:
+    rows: list[dict[str, object]] = []
+    totals: dict[tuple[str, int], int] = {}
+    for key, sheets in pfx.jinsui_books().items():
+        new_rows, new_totals = jinsui.parse_pref(key, sheets)
+        rows += new_rows
+        totals |= new_totals
+    return rows, totals
+
+
+def test_merged_prefecture_rows_have_one_row_per_year_and_prefecture(
+    pfx: SimpleNamespace,
+) -> None:
+    rows, _ = parse_all_pref(pfx)
+
+    merged = jinsui.merge_pref(rows)
+
+    assert [(r["year"], r["unit"]) for r in merged] == [
+        (y, u) for y in range(2012, 2026) for u in UNITS
+    ]
+    # 重複年（2020 年）は総人口の系列と同じく後のファイルの行を採る
+    assert {r["file"] for r in merged if r["year"] == 2020} == {"t5_2020_2024"}
+    assert {r["file"] for r in merged if r["year"] == 2019} == {"t5_2000_2020"}
+    assert merged == jinsui.merge_pref(list(reversed(rows)))
+
+
+def test_files_that_disagree_on_a_shared_prefecture_year_are_rejected(
+    pfx: SimpleNamespace,
+) -> None:
+    rows, _ = parse_all_pref(pfx)
+    first = next(r for r in rows if (r["year"], r["unit"]) == (2020, "pref:13"))
+    first["population_thousand"] = int(str(first["population_thousand"])) + 3
+    other = next(r for r in rows if (r["year"], r["unit"]) == (2020, "pref:27"))
+    other["population_thousand"] = int(str(other["population_thousand"])) - 1
+
+    with pytest.raises(ValueError, match=r"2020 pref:13.*2020 pref:27"):
+        jinsui.merge_pref(rows)
+
+
+def test_merged_prefecture_rows_need_every_year_and_prefecture(pfx: SimpleNamespace) -> None:
+    rows, _ = parse_all_pref(pfx)
+
+    with pytest.raises(ValueError, match="2025"):
+        jinsui.merge_pref([r for r in rows if r["year"] != 2025])
+    with pytest.raises(ValueError, match="2013"):
+        jinsui.merge_pref([r for r in rows if (r["year"], r["unit"]) != (2013, "pref:31")])
+
+
+def test_prefecture_tables_match_the_national_series(
+    pfx: SimpleNamespace, jfx: SimpleNamespace
+) -> None:
+    _, totals = parse_all_pref(pfx)
+    national = parse_all(jfx)
+
+    jinsui.check_pref_national(totals, national)  # does not raise
+
+    with pytest.raises(ValueError, match="2018"):
+        jinsui.check_pref_national({**totals, ("t5_2000_2020", 2018): 1}, national)
+    with pytest.raises(ValueError, match="2025"):
+        jinsui.check_pref_national({k: v for k, v in totals.items() if k[1] != 2025}, national)
+    with pytest.raises(ValueError, match="2012"):
+        jinsui.check_pref_national(totals, [r for r in national if r["year"] != 2012])
