@@ -58,6 +58,28 @@ def npa_ctx(fx: SimpleNamespace, **extra: bytes) -> Context:
     )
 
 
+def others() -> list[str]:
+    """Raw names of every edition file the fake fetcher does not serve (all but R07)."""
+    return sorted(npa.raw_name(e, k) for e in npa.EDITIONS if e != "R07" for k in npa.keys(e))
+
+
+def test_fetch_does_not_download_a_workbook_that_is_already_in_raw(fx: SimpleNamespace) -> None:
+    # 年版は確定版の刊行物。再実行のたびに npa.go.jp へ取りに行かない
+    ctx = npa_ctx(fx)
+    PIPELINE.run(Stage.FETCH, ctx)
+    first = list(ctx.fetcher.requested)
+
+    again = PIPELINE.run(Stage.FETCH, ctx)
+
+    assert npa.url("R07", "offenses") in first
+    new_requests = ctx.fetcher.requested[len(first) :]
+    assert npa.url("R07", "offenses") not in new_requests
+    assert npa.url("R07", "foreign") not in new_requests
+    assert again.written == ()
+    assert len(ctx.raw.records()) == 2
+    assert any("R07_003.xlsx" in n and "already in raw" in n for n in again.notes)
+
+
 def test_fetch_stores_each_workbook_with_licence_and_reports_unavailable_editions(
     fx: SimpleNamespace,
 ) -> None:
@@ -69,7 +91,7 @@ def test_fetch_stores_each_workbook_with_licence_and_reports_unavailable_edition
         "crime-japan/npa_hanzai_tokei/R07_003.xlsx",
         "crime-japan/npa_hanzai_tokei/R07_129.xlsx",
     )
-    assert [s.split(":")[0] for s in result.skipped] == ["H30_003.xls", "H30_131.xls"]
+    assert sorted(s.split(":")[0] for s in result.skipped) == others()
     records = ctx.raw.records()
     assert [r.name for r in records] == ["R07_003.xlsx", "R07_129.xlsx"]
     assert {r.license for r in records} == {"PDL1.0（出典：警察庁ウェブサイト）"}
@@ -96,7 +118,7 @@ def test_stage_writes_offenses_and_foreign_tables(fx: SimpleNamespace) -> None:
     assert result.written == (OFFENSES_TABLE, FOREIGN_TABLE)
     assert OFFENSES_TABLE == "staged/npa/hanzai_tokei_offenses"
     assert FOREIGN_TABLE == "staged/npa/hanzai_tokei_foreign"
-    assert [s.split(":")[0] for s in result.skipped] == ["H30_003.xls", "H30_131.xls"]
+    assert sorted(s.split(":")[0] for s in result.skipped) == others()
     offenses = ctx.tables.read_table(OFFENSES_TABLE)
     assert len(offenses) == 14 * 49
     assert tuple(offenses[0]) == (
@@ -149,7 +171,8 @@ def test_stage_without_raw_writes_nothing() -> None:
     result = PIPELINE.run(Stage.STAGE, ctx)
 
     assert result.written == ()
-    assert len(result.skipped) == 4 and all("raw missing" in s for s in result.skipped)
+    assert len(result.skipped) == len(others()) + 2
+    assert all("raw missing" in s for s in result.skipped)
     assert ctx.tables.list_tables() == []
 
 

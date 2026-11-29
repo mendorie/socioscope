@@ -46,8 +46,11 @@ def build_panel(rows: list[dict[str, object]]) -> list[dict[str, object]]:
 def fetch(ctx: Context) -> StageResult:
     written: list[str] = []
     skipped: list[str] = []
-    written, skipped = _fetch_npa(ctx, written, skipped)
-    return StageResult(stage=Stage.FETCH, written=tuple(written), skipped=tuple(skipped))
+    notes: list[str] = []
+    written, skipped, notes = _fetch_npa(ctx, written, skipped, notes)
+    return StageResult(
+        stage=Stage.FETCH, written=tuple(written), skipped=tuple(skipped), notes=tuple(notes)
+    )
 
 
 def stage(ctx: Context) -> StageResult:
@@ -80,12 +83,19 @@ FOREIGN_TABLE = "staged/npa/hanzai_tokei_foreign"
 _NPA_TABLES = {"offenses": OFFENSES_TABLE, "foreign": FOREIGN_TABLE}
 
 
-def _fetch_npa(ctx: Context, written: list[str], skipped: list[str]) -> tuple[list[str], list[str]]:
+def _fetch_npa(
+    ctx: Context, written: list[str], skipped: list[str], notes: list[str]
+) -> tuple[list[str], list[str], list[str]]:
     if not ctx.wants(npa.SOURCE):
-        return written, skipped
+        return written, skipped, notes
+    kept: list[str] = []
     for edition in sorted(npa.EDITIONS, key=lambda e: npa.EDITIONS[e].year, reverse=True):
-        for key in npa.KEYS:
+        for key in npa.keys(edition):
             url, name = npa.url(edition, key), npa.raw_name(edition, key)
+            if ctx.raw.get(theme=THEME, source=npa.SOURCE, name=name) is not None:
+                # An edition is a published yearbook: one download each, not one per run.
+                kept.append(name)
+                continue
             try:
                 payload = ctx.fetcher.fetch(url)
             except FetchError as e:
@@ -104,15 +114,17 @@ def _fetch_npa(ctx: Context, written: list[str], skipped: list[str]) -> tuple[li
                 payload=payload,
             )
             written.append(rec.relative_path)
-    return written, skipped
+    if kept:
+        notes.append(f"npa: {len(kept)} already in raw, not fetched again: {', '.join(kept)}")
+    return written, skipped, notes
 
 
 def _stage_npa(ctx: Context, written: list[str], skipped: list[str]) -> tuple[list[str], list[str]]:
     if not ctx.wants(npa.SOURCE):
         return written, skipped
-    staged: dict[str, list[dict[str, object]]] = {key: [] for key in npa.KEYS}
+    staged: dict[str, list[dict[str, object]]] = {key: [] for key in _NPA_TABLES}
     for edition in sorted(npa.EDITIONS, key=lambda e: npa.EDITIONS[e].year, reverse=True):
-        for key in npa.KEYS:
+        for key in npa.keys(edition):
             name = npa.raw_name(edition, key)
             payload = ctx.raw.get(theme=THEME, source=npa.SOURCE, name=name)
             if payload is None:
@@ -124,7 +136,7 @@ def _stage_npa(ctx: Context, written: list[str], skipped: list[str]) -> tuple[li
                 staged[key] += parse(sheets, edition)
             except ValueError as e:
                 skipped.append(f"{name}: layout not recognised ({e})")
-    for key in npa.KEYS:
+    for key in _NPA_TABLES:
         if staged[key]:
             ctx.tables.write_table(_NPA_TABLES[key], staged[key])
             written.append(_NPA_TABLES[key])
@@ -138,7 +150,7 @@ def _mart_npa(
         return rows, skipped, notes
     tables = set(ctx.tables.list_tables())
     inputs: dict[str, list[dict[str, object]]] = {}
-    for key in npa.KEYS:
+    for key in _NPA_TABLES:
         if _NPA_TABLES[key] in tables:
             inputs[key] = ctx.tables.read_table(_NPA_TABLES[key])
         else:

@@ -23,6 +23,57 @@ def test_urls_and_raw_names_follow_the_edition_table(fx: SimpleNamespace) -> Non
     assert npa.LICENSE == "PDL1.0（出典：警察庁ウェブサイト）"
 
 
+def test_editions_cover_h17_and_h23_to_r07_with_era_specific_directories() -> None:
+    assert sorted(npa.EDITIONS, key=lambda e: npa.EDITIONS[e].year) == [
+        "H17",  # Excel のある最古の年版。H18〜H22 は URL を確定できず未収録
+        *(f"H{n}" for n in range(23, 31)),
+        *(f"R{n:02d}" for n in range(1, 8)),
+    ]
+    assert [npa.EDITIONS[e].year for e in ("H23", "H24", "H29", "R01", "R06")] == [
+        2011,
+        2012,
+        2017,
+        2019,
+        2024,
+    ]
+    root = "https://www.npa.go.jp/"
+    assert npa.url("R06", "offenses") == f"{root}toukei/soubunkan/R06/excel/R06_003.xlsx"
+    assert npa.url("R01", "offenses") == f"{root}toukei/soubunkan/R01/excel/R01_003.xlsx"
+    assert npa.url("H25", "offenses") == f"{root}toukei/soubunkan/h25/excel/H25_003.xls"
+    # 平成 24 年版以前は /archive/ 配下
+    assert npa.url("H24", "offenses") == f"{root}archive/toukei/keiki/h24/excel/H24_003.xls"
+    assert npa.url("H23", "foreign") == f"{root}archive/toukei/keiki/h23/excel/H23_133.xls"
+    # 平成 17 年版は年版ディレクトリ直下、表番号は 2 桁詰め
+    assert npa.url("H17", "offenses") == f"{root}archive/toukei/keiki/h17/H17_03.xls"
+    assert npa.url("H17", "foreign") == f"{root}archive/toukei/keiki/h17/H17_134.xls"
+    assert npa.raw_name("H17", "offenses") == "H17_003.xls"
+    assert npa.EDITIONS["H17"].year == 2005
+
+
+def test_an_edition_can_name_its_files_differently_but_raw_names_stay_uniform() -> None:
+    # 古い年版はファイル名の桁数や置き場所が違う。URL だけ年版ごとの書式で作り、raw 名は揃える
+    e = npa.Edition("H99", 2087, "archive/x/h99", "xls", 134, file_pattern="H99_{no:02d}.xls")
+
+    assert npa.file_url(e, 3) == "https://www.npa.go.jp/archive/x/h99/H99_03.xls"
+    assert npa.file_url(e, 134) == "https://www.npa.go.jp/archive/x/h99/H99_134.xls"
+    assert npa.file_name(e, 3) == "H99_003.xls"
+    default = npa.EDITIONS["R07"]
+    assert npa.file_url(default, 3) == npa.url("R07", "offenses")
+
+
+def test_only_editions_needed_for_the_foreign_series_fetch_the_foreign_table() -> None:
+    # 年次別 外国人は 10 年分載るので、1996–2025 は H17・H23・H30・R07 の 4 年版で足りる
+    with_foreign = {e for e in npa.EDITIONS if "foreign" in npa.keys(e)}
+    assert with_foreign == {"H17", "H23", "H30", "R07"}
+    assert all(npa.keys(e)[0] == "offenses" for e in npa.EDITIONS)
+    assert npa.keys("R03") == ("offenses",)
+
+
+def test_every_edition_fixes_the_six_offences_that_make_up_juyo() -> None:
+    for e in npa.EDITIONS.values():
+        assert len(e.juyo_codes) == 6 and e.juyo_codes[:4] == ("A-a", "A-b", "A-c", "A-d")
+
+
 def test_prefecture_list_is_the_47_in_jis_order(fx: SimpleNamespace) -> None:
     assert len(npa.PREFECTURES) == 47
     assert npa.PREFECTURES[0] == "北海道" and npa.PREFECTURES[12] == "東京"
@@ -160,7 +211,8 @@ def test_parse_offenses_keeps_not_applicable_cells_as_null(fx: SimpleNamespace) 
     sheets = fx.offense_sheets()
     extra = fx.offense_sheet("D", (2024, 2025))
     extra[2][2] = "E-b-4 面会要求等"
-    extra[7][2:9] = ["･･･"] * 3 + ["…"] * 4  # 令和 7 年版は「･･･」、平成 30 年版は「…」
+    # 令和 5〜7 年版「･･･」(半角)、平成 23〜令和元年版「…」、平成 17 年版「・・・」(全角)
+    extra[7][2:9] = ["･･･"] * 3 + ["…"] * 2 + ["・・・"] * 2
     sheets["E-b-4"] = extra
 
     rows = [r for r in npa.parse_offenses(sheets, "R07") if r["crime_code"] == "E-b-4"]
@@ -198,6 +250,66 @@ def test_parse_offenses_skips_traffic_sheets_and_rejects_unknown_sheets(
         npa.parse_offenses(sheets, "R07")
 
 
+def test_parse_offenses_normalises_sheet_names_seen_in_real_editions(fx: SimpleNamespace) -> None:
+    # 令和 5・6 年版「E-ｃ」（全角 c）、平成 25 年版「F-20 -2」（空白入り）
+    # 「F-46・48」（2 罪種の合算）
+    sheets = fx.offense_sheets()
+    for odd in ("E-ｃ", "F-20 -2", "F-46・48"):
+        sheets[odd] = fx.offense_sheet("D", (2024, 2025))
+
+    codes = {r["crime_code"] for r in npa.parse_offenses(sheets, "R07")}
+
+    assert {"E-c", "F-20-2", "F-46・48"} <= codes
+    assert not {"E-ｃ", "F-20 -2"} & codes
+
+
+def test_parse_offenses_rejects_two_sheets_that_normalise_to_the_same_code(
+    fx: SimpleNamespace,
+) -> None:
+    sheets = fx.offense_sheets()
+    sheets["Ｄ"] = fx.offense_sheet("D", (2024, 2025))
+
+    with pytest.raises(ValueError, match="D: duplicate sheet"):
+        npa.parse_offenses(sheets, "R07")
+
+
+def test_parse_offenses_keeps_a_hyphen_cell_as_null(fx: SimpleNamespace) -> None:
+    # 平成 23・25 年版には「-」のセルがある。0 か不詳か表からは決められないので NULL にする
+    sheets = fx.offense_sheets()
+    extra = fx.offense_sheet("D", (2024, 2025))
+    extra[2][2] = "D-e あっせん利得処罰法"
+    extra[7][6] = "-"
+    sheets["D-e"] = extra
+
+    rows = [r for r in npa.parse_offenses(sheets, "R07") if r["crime_code"] == "D-e"]
+
+    assert rows[0]["arrested_female"] is None and isinstance(rows[0]["arrested_persons"], int)
+
+
+def test_known_source_defect_becomes_null_and_only_that_cell(fx: SimpleNamespace) -> None:
+    # 平成 24 年版 F-4 公務執行妨害 京都府の検挙件数は 71.246 と印字されている
+    # （件数として成立しない）
+    assert npa.KNOWN_DEFECTS == {("H24", "F-4", "pref:26", "cleared_cases"): 71.246}
+    years = (2011, 2012)
+    sheets = fx.offense_sheets(years, h30=True)
+    f4 = fx.offense_sheet("D", years, h30=True)
+    f4[3][2] = "F-4 公務執行妨害罪"
+    kyoto = next(r for r in f4 if len(r) > 1 and r[1] == "京都")
+    kyoto[4] = 71.246
+    sheets["F-4"] = f4
+
+    rows = [r for r in npa.parse_offenses(sheets, "H24") if r["crime_code"] == "F-4"]
+
+    cell = next(r for r in rows if r["unit"] == "pref:26")
+    assert cell["cleared_cases"] is None and isinstance(cell["recognized_cases"], int)
+    assert sum(r["cleared_cases"] is None for r in rows) == 1
+
+    # 同じ値でも別のセルなら通さない
+    kyoto[4], kyoto[5] = 71.0, 71.246
+    with pytest.raises(ValueError, match="F-4: .*non-integer"):
+        npa.parse_offenses(sheets, "H24")
+
+
 def test_parse_offenses_checks_prefectures_sum_to_the_national_row(fx: SimpleNamespace) -> None:
     sheets = fx.offense_sheets()
     row = next(r for r in sheets["C"] if len(r) > 1 and r[1] == "大阪")
@@ -232,7 +344,18 @@ def test_parse_offenses_requires_the_sheets_used_by_the_checks(fx: SimpleNamespa
     sheets = fx.offense_sheets()
     del sheets["F-28"]
 
-    with pytest.raises(ValueError, match="略取誘拐"):
+    with pytest.raises(ValueError, match="F-28"):
+        npa.parse_offenses(sheets, "R07")
+
+
+def test_parse_offenses_checks_the_juyo_sheets_carry_the_expected_offence_names(
+    fx: SimpleNamespace,
+) -> None:
+    # 年版で細目コードがずれて F-28 が別の罪種になっていたら、合計が偶然合っても通さない
+    sheets = fx.offense_sheets()
+    sheets["F-28"][2][2] = "F-28 名誉毀損罪"
+
+    with pytest.raises(ValueError, match="F-28.*略取誘拐"):
         npa.parse_offenses(sheets, "R07")
 
 
@@ -399,8 +522,17 @@ def test_build_panel_rows_prefers_the_latest_edition_and_reports_disagreement(
     assert [r["year"] for r in rainichi] == list(range(2017, 2026))
     assert rainichi[1]["value"] == 1000 + 2018  # R07 value, not the bumped H30 one
     assert len(notes) == 2
-    assert "offenses" in notes[0] and "H30" in notes[0] and "R07" in notes[0]
-    assert "foreign" in notes[1]
+    # 年・区分・列ごとの件数を出す（訂正情報による差かどうかを追えるように）
+    assert notes[0].startswith("npa offenses: 24 cells differ between editions")
+    assert "H30→R07: 24" in notes[0]
+    assert "year 2017: 12" in notes[0] and "year 2018: 12" in notes[0]
+    for code in ("刑法犯総数", "重要犯罪", "A", "C"):
+        assert f"{code}: 6" in notes[0]
+    for col in ("recognized_cases", "cleared_cases", "arrested_persons"):
+        assert f"{col}: 8" in notes[0]
+    assert notes[1].startswith("npa foreign: 4 cells differ between editions")
+    assert "year 2018: 4" in notes[1] and "2017" not in notes[1]
+    assert "foreign_rainichi: 4" in notes[1] and "foreign_other" not in notes[1]
 
 
 def test_build_panel_rows_is_silent_when_editions_agree(fx: SimpleNamespace) -> None:

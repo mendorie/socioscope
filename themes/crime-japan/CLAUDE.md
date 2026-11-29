@@ -9,7 +9,7 @@ src/theme_crime_japan/
                 `build_panel`: long 形式 mart（iso3, year, unit, category, group, metric, value, source）のソート・キー重複検査
   wiring.py     PIPELINE（entry point）。stage 関数の登録のみ
   npa.py        警察庁 犯罪統計書（表 3 罪種別・都道府県別、年次別 外国人）の純粋変換。`EDITIONS`（年版 → URL・拡張子・
-                表番号。実ファイルで確認した年版だけ）、`parse_offenses` / `parse_foreign`（検算つき）、`build_panel_rows`
+                表番号。実ファイルで確認した平成 17 年版と平成 23〜令和 7 年版）、`JUYO_CODES`、`KNOWN_DEFECTS`（元ファイルの誤記）、`parse_offenses` / `parse_foreign`（検算つき）、`build_panel_rows`
   <source>.py   （予定）警察白書 図表 / estat.py 犯罪統計 CSV・在留外国人統計・人口推計 /
                 moj.py 犯罪白書 xlsx / survey.py 治安に関する世論調査・アンケート / standardize.py 間接標準化の純粋関数
   analysis/     report 用スクリプト（決定的、1 report 1 ファイル）
@@ -21,8 +21,8 @@ tests/          conftest.py（実ファイルの様式を縮約したシート�
 ## テーブル
 | name | 粒度 | 列 |
 |---|---|---|
-| `marts/crime_japan_panel` | iso3×year×unit×category×group×metric×source（long） | iso3, year, unit（national / pref:<2 桁コード>）, category（penal_code / juyo / kyoaku / theft / other_penal / special_law / all）, group（total / japanese / foreign_rainichi / foreign_other / foreign_resident）, metric（recognized_cases / cleared_cases / arrested_persons / population / share_pct）, value, source。現在は `npa_hanzai_tokei` のみ（2009–2025、都道府県別は 2018・2025）。other_penal = 刑法犯総数 − 重要犯罪。外国人は category = penal_code / special_law × group = foreign_rainichi / foreign_other。行が 0 のときは書かない |
-| `staged/npa/hanzai_tokei_offenses` | year×unit×crime_code×edition | iso3, year, unit, crime_code（表 3 のシート名: 刑法犯総数 / 重要犯罪 / A / A-a …）, crime_label, recognized_cases, cleared_cases, clearance_rate_pct（全国行のみ）, arrested_persons, arrested_female, arrested_juvenile, arrested_juvenile_female, edition, table_no, source。年版ごとに重複年を持つ（mart で最新年版を採る）。「･･･」は NULL。細目の crime_code は年版でずれうるので、年版をまたぐ集計は crime_label を確認する |
+| `marts/crime_japan_panel` | iso3×year×unit×category×group×metric×source（long） | iso3, year, unit（national / pref:<2 桁コード>）, category（penal_code / juyo / kyoaku / theft / other_penal / special_law / all）, group（total / japanese / foreign_rainichi / foreign_other / foreign_resident）, metric（recognized_cases / cleared_cases / arrested_persons / population / share_pct）, value, source。現在は `npa_hanzai_tokei` のみ（全国 1996–2025、外国人 1996–2025、都道府県別 2005 と 2011–2025。**都道府県別 2006–2010 と 1995 年以前は無い**: 平成 18〜22 年版は URL 未確定、平成 12〜16 年版は PDF のみ）。other_penal = 刑法犯総数 − 重要犯罪。外国人は category = penal_code / special_law × group = foreign_rainichi / foreign_other。行が 0 のときは書かない |
+| `staged/npa/hanzai_tokei_offenses` | year×unit×crime_code×edition | iso3, year, unit, crime_code（表 3 のシート名: 刑法犯総数 / 重要犯罪 / A / A-a …）, crime_label, recognized_cases, cleared_cases, clearance_rate_pct（全国行のみ）, arrested_persons, arrested_female, arrested_juvenile, arrested_juvenile_female, edition, table_no, source。年版ごとに重複年を持つ（mart で最新年版を採る）。「･･･」「・・・」「…」「-」と `KNOWN_DEFECTS` のセルは NULL。細目の crime_code は年版でずれうるので、年版をまたぐ集計は crime_label を確認する |
 | `staged/npa/hanzai_tokei_foreign` | year×law_category×group×edition | iso3, year, law_category（penal_code / special_law）, group（total / foreign_rainichi / foreign_other）, cleared_cases, arrested_persons, edition, table_no, source |
 
 ## テーマ固有の規約
@@ -34,3 +34,5 @@ tests/          conftest.py（実ファイルの様式を縮約したシート�
 - 国籍別の率は母数の大きい国籍に限り、順位表にしない。閾値は分析前に設計書へ固定する。
 - 因果の主張はしない（設計書「言えないこと」）。都道府県パネルは関連の有無まで。
 - 個別事件・個人を特定できる情報は扱わない。集計統計のみ。
+- 外国人の特別法犯（category = special_law）は、平成 17・23 年版の表では「送致件数・送致人員」である旨の注が付く（平成 30 年版以降は注なし、重複年の数値は一致）。report で特別法犯の長期推移を書くときはこの注を添える。
+- 都道府県パネルは 2011 年以降が連続。2005 年は平成 17 年版の 1 年分だけなので、パネル分析（H5）には使わない。
