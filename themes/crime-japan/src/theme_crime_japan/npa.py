@@ -1,0 +1,513 @@
+"""警察庁 犯罪統計書「令和◯年の犯罪」: workbook sheets -> staged rows -> panel rows. Pure.
+
+Licence and table inventory: design/data-sources.md（警察庁 犯罪統計書）。Only the two layouts
+that were opened and checked against the real files are in ``EDITIONS`` (令和 7 年版 xlsx,
+平成 30 年版 xls). Table numbers and file formats shift between editions, so another edition is
+added by appending to ``EDITIONS`` *after* looking at its files — the parsers fail closed
+(``ValueError``) on a title, header, row label or year format they have not seen.
+
+- 表 3「年次別 都道府県別 罪種別 認知・検挙件数及び検挙人員」: one sheet per offence class. Each
+  sheet has the national figures for 10 years and the prefectures for the edition year only.
+- 「年次別 外国人による犯罪の検挙件数及び検挙人員」(表 129 in R07, 131 in H30): 刑法犯／特別法犯 ×
+  10 years × 総数／来日外国人／その他の外国人.
+"""
+
+import io
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+
+SOURCE = "npa_hanzai_tokei"
+LICENSE = "PDL1.0（出典：警察庁ウェブサイト）"
+BASE = "https://www.npa.go.jp/toukei/soubunkan/"
+OFFENSES_TABLE_NO = 3
+KEYS: tuple[str, ...] = ("offenses", "foreign")
+
+
+@dataclass(frozen=True)
+class Edition:
+    code: str  # file-name prefix, e.g. R07
+    year: int  # the edition's own (latest) year
+    directory: str  # under BASE; case differs between eras
+    ext: str
+    foreign_table_no: int
+
+
+EDITIONS: dict[str, Edition] = {
+    "H30": Edition("H30", 2018, "h30", "xls", 131),
+    "R07": Edition("R07", 2025, "R07", "xlsx", 129),
+}
+
+MAGIC: dict[str, bytes] = {"xls": b"\xd0\xcf\x11\xe0", "xlsx": b"PK"}
+
+# JIS X 0401 order; index + 1 is the prefecture code. Names as printed in the tables.
+PREFECTURES: tuple[str, ...] = (
+    *("北海道", "青森", "岩手", "宮城", "秋田", "山形", "福島", "茨城", "栃木", "群馬"),
+    *("埼玉", "千葉", "東京", "神奈川", "新潟", "富山", "石川", "福井", "山梨", "長野"),
+    *("岐阜", "静岡", "愛知", "三重", "滋賀", "京都", "大阪", "兵庫", "奈良", "和歌山"),
+    *("鳥取", "島根", "岡山", "広島", "山口", "徳島", "香川", "愛媛", "高知", "福岡"),
+    *("佐賀", "長崎", "熊本", "大分", "宮崎", "鹿児島", "沖縄"),
+)
+_PREF_CODE = {name: f"pref:{i + 1:02d}" for i, name in enumerate(PREFECTURES)}
+# Rows that are not prefectures: 北海道の方面本部 and 管区警察局 subtotals.
+_NON_PREF = frozenset(
+    ("札幌", "函館", "旭川", "釧路", "北見", "東北", "関東", "中部", "近畿", "中国", "四国", "九州")
+)
+
+Rows = list[list[object]]
+Sheets = dict[str, Rows]
+
+
+def table_no(edition: str, key: str) -> int:
+    return OFFENSES_TABLE_NO if key == "offenses" else EDITIONS[edition].foreign_table_no
+
+
+def raw_name(edition: str, key: str) -> str:
+    e = EDITIONS[edition]
+    return f"{e.code}_{table_no(edition, key):03d}.{e.ext}"
+
+
+def url(edition: str, key: str) -> str:
+    return f"{BASE}{EDITIONS[edition].directory}/excel/{raw_name(edition, key)}"
+
+
+def magic(edition: str) -> bytes:
+    return MAGIC[EDITIONS[edition].ext]
+
+
+def workbook_sheets(payload: bytes, ext: str) -> Sheets:
+    """All sheets of a workbook as {sheet name: rows of cell values}."""
+    if ext == "xls":
+        import xlrd
+
+        try:
+            book = xlrd.open_workbook(file_contents=payload)
+            return {
+                sh.name: [[sh.cell_value(r, c) for c in range(sh.ncols)] for r in range(sh.nrows)]
+                for sh in book.sheets()
+            }
+        except Exception as e:
+            msg = "payload is not a readable xls"
+            raise ValueError(msg) from e
+    import openpyxl
+
+    try:
+        wb = openpyxl.load_workbook(io.BytesIO(payload), read_only=True, data_only=True)
+        return {ws.title: [list(r) for r in ws.iter_rows(values_only=True)] for ws in wb.worksheets}
+    except Exception as e:
+        msg = "payload is not a readable xlsx"
+        raise ValueError(msg) from e
+
+
+# ---- helpers ---------------------------------------------------------------------------
+
+
+def _cell(row: Sequence[object], i: int) -> object:
+    return row[i] if 0 <= i < len(row) else None
+
+
+def _squash(v: object) -> str:
+    """Cell text with every kind of whitespace removed (labels are padded with spaces)."""
+    return "" if v is None else re.sub(r"\s+", "", str(v))
+
+
+def _label(v: object) -> str:
+    return "" if v is None else re.sub(r"\s+", " ", str(v)).strip()
+
+
+def _int(v: object, where: str) -> int:
+    if isinstance(v, bool) or not isinstance(v, int | float) or float(v) != int(v):
+        msg = f"{where}: non-integer cell {v!r}"
+        raise ValueError(msg)
+    return int(v)
+
+
+# Printed where a figure does not exist for that year (an offence created later, e.g. 面会要求等
+# before 2023). Kept as NULL, never as 0.
+NOT_APPLICABLE = frozenset(("･･･", "…"))  # R07 / H30 spellings
+
+
+def _count(v: object, where: str) -> int | None:
+    return None if _squash(v) in NOT_APPLICABLE else _int(v, where)
+
+
+def _check_years(years: Sequence[int], edition: Edition, where: str) -> None:
+    ok = bool(years) and years[-1] == edition.year
+    ok = ok and list(years) == list(range(years[0], years[0] + len(years)))
+    if not ok:
+        msg = f"{where}: years {list(years)} are not consecutive up to {edition.year}"
+        raise ValueError(msg)
+
+
+# ---- 表 3 年次別 都道府県別 罪種別 認知・検挙件数及び検挙人員 -------------------------------
+
+_OFFENSES_TITLE = re.compile(
+    r"^３年次別(都道)?府県別罪種別認知・検挙件数及び検挙人員(（つづき）)?$"
+)
+_COUNTS: tuple[tuple[str, int], ...] = (
+    ("recognized_cases", 2),
+    ("cleared_cases", 4),
+    ("arrested_persons", 5),
+    ("arrested_female", 6),
+    ("arrested_juvenile", 7),
+    ("arrested_juvenile_female", 8),
+)
+_CHECKED: tuple[str, ...] = ("recognized_cases", "cleared_cases", "arrested_persons")
+
+
+def _parse_offense_sheet(name: str, rows: Rows, edition: Edition) -> list[dict[str, object]]:
+    h = next((i for i, r in enumerate(rows) if _squash(_cell(r, 1)) == "年次及び都道府県"), None)
+    if h is None or h == 0:
+        msg = f"{name}: header row not found"
+        raise ValueError(msg)
+    head = rows[h]
+    if (
+        _squash(_cell(head, 2)) != "認知件数"
+        or _squash(_cell(head, 3)) != "検挙件数検挙率"
+        or _squash(_cell(head, 5)) != "検挙人員"
+        or _squash(_cell(_cell_row(rows, h + 2), 6)) != "うち）女"
+        or _squash(_cell(_cell_row(rows, h + 1), 7)) != "うち）少年"
+    ):
+        msg = f"{name}: header columns changed"
+        raise ValueError(msg)
+    if not any(_OFFENSES_TITLE.match(_squash(c)) for r in rows[:h] for c in r):
+        msg = f"{name}: title is not 表 3 (年次別 都道府県別 罪種別 認知・検挙件数及び検挙人員)"
+        raise ValueError(msg)
+    crime_label = _label(_cell(rows[h - 1], 2))
+    if not crime_label:
+        msg = f"{name}: header has no offence label above it"
+        raise ValueError(msg)
+
+    national: list[dict[str, object]] = []
+    prefs: list[dict[str, object]] = []
+    for r in rows[h + 1 :]:
+        label = _squash(_cell(r, 1))
+        if label == "確認用" or label.startswith("注"):
+            break  # check block (H30) / footnotes: nothing below is data
+        if not label or label in ("%",):
+            continue
+        # "2017     29" / "2020 　　２": the western year, then the era year after spaces
+        year = re.match(r"^\s*([0-9]{4})(?:\s|$)", str(_cell(r, 1)))
+        if year:
+            unit = "national"
+        elif label in _PREF_CODE:
+            unit = _PREF_CODE[label]
+        elif label.removesuffix("管区") in _NON_PREF:
+            continue
+        else:
+            msg = f"{name}: unknown row label {label!r}"
+            raise ValueError(msg)
+        row: dict[str, object] = {
+            "iso3": "JPN",
+            "year": int(year.group(1)) if year else edition.year,
+            "unit": unit,
+            "crime_code": name,
+            "crime_label": crime_label,
+        }
+        for col, i in _COUNTS:
+            row[col] = _count(_cell(r, i), f"{name}: {label} {col}")
+        rate = _cell(r, 3)
+        row["clearance_rate_pct"] = (
+            float(rate) if year and isinstance(rate, int | float) and rate is not True else None
+        )
+        row |= {"edition": edition.code, "table_no": OFFENSES_TABLE_NO, "source": SOURCE}
+        (national if year else prefs).append(row)
+
+    _check_years([int(str(r["year"])) for r in national], edition, name)
+    if len({r["unit"] for r in prefs}) != len(PREFECTURES) or len(prefs) != len(PREFECTURES):
+        msg = f"{name}: {len(prefs)} prefectures (expected {len(PREFECTURES)})"
+        raise ValueError(msg)
+    for col in _CHECKED:
+        values = [r[col] for r in prefs]
+        total = None if None in values else sum(int(str(v)) for v in values)
+        if total != national[-1][col]:
+            msg = f"{name}: prefectures sum to {total}, national {col} is {national[-1][col]}"
+            raise ValueError(msg)
+    ordered = {k: None for k in _STAGED_OFFENSE_COLUMNS}
+    return [{**ordered, **r} for r in national + prefs]
+
+
+_STAGED_OFFENSE_COLUMNS: tuple[str, ...] = (
+    "iso3",
+    "year",
+    "unit",
+    "crime_code",
+    "crime_label",
+    "recognized_cases",
+    "cleared_cases",
+    "clearance_rate_pct",
+    "arrested_persons",
+    "arrested_female",
+    "arrested_juvenile",
+    "arrested_juvenile_female",
+    "edition",
+    "table_no",
+    "source",
+)
+
+
+def _cell_row(rows: Rows, i: int) -> Sequence[object]:
+    return rows[i] if i < len(rows) else ()
+
+
+def _national(rows: Sequence[Mapping[str, object]], code: str) -> dict[int, tuple[int, ...]] | None:
+    out: dict[int, tuple[int, ...]] = {}
+    for r in rows:
+        if r["crime_code"] != code or r["unit"] != "national":
+            continue
+        if any(r[c] is None for c in _CHECKED):
+            msg = f"{code}: {r['year']} has no figure (･･･) but is needed for a check"
+            raise ValueError(msg)
+        out[int(str(r["year"]))] = tuple(int(str(r[c])) for c in _CHECKED)
+    return out or None
+
+
+def _check_composition(
+    rows: Sequence[Mapping[str, object]], whole: str, parts: Sequence[str], what: str
+) -> None:
+    total = _national(rows, whole)
+    series = [_national(rows, p) for p in parts]
+    if total is None or any(s is None for s in series):
+        msg = f"{what}: a sheet needed for the check is missing ({whole} = {' + '.join(parts)})"
+        raise ValueError(msg)
+    for year, values in total.items():
+        summed = tuple(sum(s[year][i] for s in series if s) for i in range(len(_CHECKED)))
+        if summed != values:
+            msg = f"{what}: {year} parts {summed} != {whole} {values}"
+            raise ValueError(msg)
+
+
+def _code_by_label(rows: Sequence[Mapping[str, object]], pattern: str, what: str) -> str:
+    codes = sorted(
+        {str(r["crime_code"]) for r in rows if re.search(pattern, str(r["crime_label"]))}
+    )
+    if len(codes) != 1:
+        msg = f"重要犯罪: expected exactly one sheet for {what}, found {codes}"
+        raise ValueError(msg)
+    return codes[0]
+
+
+# 交通業過 is outside 刑法犯総数（交通業過を除く）and its two sheets use another column layout.
+_TRAFFIC_SHEETS = frozenset(("交通含む刑法犯総数", "交通総数"))
+_OFFENSE_SHEET = re.compile(r"^(刑法犯総数|重要犯罪|重要窃盗犯|[A-F](-[a-z0-9]+)*)$")
+
+
+def parse_offenses(sheets: Mapping[str, Rows], edition: str) -> list[dict[str, object]]:
+    """表 3 の全シート → 1 行 = 年 × 単位（全国／都道府県）× 罪種。
+
+    検算: 都道府県の合計 = 全国（最新年）、重要犯罪 = 殺人＋強盗＋放火＋不同意(強制)性交等＋
+    略取誘拐・人身売買＋不同意(強制)わいせつ、凶悪犯 = A-a..A-d、刑法犯総数 = A..F（各年、
+    認知件数・検挙件数・検挙人員）。
+    """
+    e = EDITIONS[edition]
+    out: list[dict[str, object]] = []
+    for name, rows in sheets.items():
+        if not rows or name in _TRAFFIC_SHEETS:
+            continue  # H30 has an empty trailing "Sheet1"
+        if not _OFFENSE_SHEET.match(name):
+            msg = f"{name}: unexpected sheet in 表 3"
+            raise ValueError(msg)
+        out += _parse_offense_sheet(name, rows, e)
+    violent = ("A-a", "A-b", "A-c", "A-d")
+    _check_composition(out, "A", violent, "凶悪犯")
+    kidnap = _code_by_label(out, r"^F-\d+ ?略取誘拐", "略取誘拐・人身売買")
+    indecent = _code_by_label(out, r"^E-b-\d+ ?(不同意|強制)わいせつ", "不同意(強制)わいせつ")
+    _check_composition(out, "重要犯罪", (*violent, kidnap, indecent), "重要犯罪")
+    _check_composition(out, "刑法犯総数", ("A", "B", "C", "D", "E", "F"), "刑法犯総数")
+    return out
+
+
+# ---- 年次別 外国人による犯罪の検挙件数及び検挙人員 ----------------------------------------
+
+_GROUPS: tuple[tuple[str, str], ...] = (
+    ("総数", "total"),
+    ("来日外国人", "foreign_rainichi"),
+    ("その他の外国人", "foreign_other"),
+)
+_LAWS: tuple[tuple[str, str], ...] = (("刑法犯", "penal_code"), ("特別法犯", "special_law"))
+_HEISEI = 1988
+
+
+def _year_of(cell: object, era: int | None) -> tuple[int | None, int | None]:
+    """(year, era base). Only the formats seen in the real files: '2016年', '平成21年' followed by
+    bare numbers (22.0 …) that continue the same era."""
+    s = _squash(cell)
+    if m := re.match(r"^(\d{4})年$", s):
+        return int(m.group(1)), None
+    if m := re.match(r"^平成(\d{1,2})年$", s):
+        return _HEISEI + int(m.group(1)), _HEISEI
+    if era and isinstance(cell, int | float) and not isinstance(cell, bool) and cell == int(cell):
+        return era + int(cell), era
+    return None, era
+
+
+def parse_foreign(sheets: Mapping[str, Rows], edition: str) -> list[dict[str, object]]:
+    """年次別 外国人の表 → 1 行 = 年 × 刑法犯／特別法犯 × 総数／来日外国人／その他の外国人。"""
+    e = EDITIONS[edition]
+    title = f"{e.foreign_table_no}年次別外国人による犯罪の検挙件数及び検挙人員"
+    rows = next(
+        (rs for rs in sheets.values() if any(_squash(c) == title for r in rs[:4] for c in r)),
+        None,
+    )
+    if rows is None:
+        msg = f"{edition}: no sheet with the title {title!r}"
+        raise ValueError(msg)
+    h = next((i for i, r in enumerate(rows) if "来日外国人" in [_squash(c) for c in r]), None)
+    if h is None:
+        msg = f"{edition}: header row (総数／来日外国人／その他の外国人) not found"
+        raise ValueError(msg)
+    head = [_squash(c) for c in rows[h]]
+    sub = _cell_row(rows, h + 1)
+    cols: dict[str, int] = {}
+    for jp, group in _GROUPS:
+        if head.count(jp) != 1:
+            msg = f"{edition}: header column {jp!r} not found exactly once"
+            raise ValueError(msg)
+        i = head.index(jp)
+        if (_squash(_cell(sub, i)), _squash(_cell(sub, i + 1))) != ("検挙件数", "検挙人員"):
+            msg = f"{edition}: header under {jp!r} is not 検挙件数／検挙人員"
+            raise ValueError(msg)
+        cols[group] = i
+    first = min(cols.values())
+
+    out: list[dict[str, object]] = []
+    years: dict[str, list[int]] = {law: [] for _, law in _LAWS}
+    law: str | None = None
+    era: int | None = None
+    for r in rows[h + 2 :]:
+        lead = [c for c in r[:first] if c not in (None, "")]
+        if not lead:
+            continue
+        text = _squash(lead[0])
+        if text.startswith("注"):
+            break
+        for jp, code in _LAWS:
+            if text.startswith(jp):
+                law, era = code, None
+        year, era = _year_of(lead[-1], era)
+        if year is None or law is None:
+            msg = f"{edition}: unrecognised year cell {lead[-1]!r} (law section {law})"
+            raise ValueError(msg)
+        years[law].append(year)
+        got: dict[str, tuple[int, int]] = {}
+        for group, i in cols.items():
+            where = f"{edition}: 外国人 {law} {year} {group}"
+            got[group] = (_int(_cell(r, i), where), _int(_cell(r, i + 1), where))
+            out.append(
+                {
+                    "iso3": "JPN",
+                    "year": year,
+                    "law_category": law,
+                    "group": group,
+                    "cleared_cases": got[group][0],
+                    "arrested_persons": got[group][1],
+                    "edition": e.code,
+                    "table_no": e.foreign_table_no,
+                    "source": SOURCE,
+                }
+            )
+        for k in (0, 1):
+            if got["total"][k] != got["foreign_rainichi"][k] + got["foreign_other"][k]:
+                msg = f"{edition}: 外国人 {law} {year}: 総数 != 来日外国人 + その他の外国人"
+                raise ValueError(msg)
+    for code, ys in years.items():
+        _check_years(ys, e, f"{edition}: 外国人 {code}")
+    return out
+
+
+# ---- mart rows for marts/crime_japan_panel -----------------------------------------------
+
+# 表 3 のシート名 → panel の category。シート名（罪種コード）は細目では年版でずれうるので、
+# 年版をまたいで使うのは確認済みのこの 4 つだけ。
+CATEGORY_BY_CODE: dict[str, str] = {
+    "刑法犯総数": "penal_code",
+    "重要犯罪": "juyo",
+    "A": "kyoaku",
+    "C": "theft",
+}
+PANEL_METRICS: tuple[str, ...] = ("recognized_cases", "cleared_cases", "arrested_persons")
+FOREIGN_METRICS: tuple[str, ...] = ("cleared_cases", "arrested_persons")
+
+_Key = tuple[object, ...]
+
+
+def _latest(
+    rows: Sequence[Mapping[str, object]],
+    key_cols: Sequence[str],
+    value_cols: Sequence[str],
+    what: str,
+) -> tuple[dict[_Key, Mapping[str, object]], list[str]]:
+    """One row per key, from the newest edition; older editions that disagree go to notes."""
+    by_key: dict[_Key, list[Mapping[str, object]]] = {}
+    for r in rows:
+        by_key.setdefault(tuple(r[c] for c in key_cols), []).append(r)
+    best: dict[_Key, Mapping[str, object]] = {}
+    differing: list[str] = []
+    for key in sorted(by_key, key=lambda k: tuple(str(x) for x in k)):
+        versions = sorted(by_key[key], key=lambda r: EDITIONS[str(r["edition"])].year)
+        best[key] = versions[-1]
+        for old in versions[:-1]:
+            if any(old[c] != versions[-1][c] for c in value_cols):
+                cell = "/".join(str(x) for x in key)
+                differing.append(f"{cell} ({old['edition']} vs {versions[-1]['edition']})")
+    notes: list[str] = []
+    if differing:
+        shown = ", ".join(differing[:5]) + (" …" if len(differing) > 5 else "")
+        notes.append(
+            f"npa {what}: {len(differing)} cells differ between editions "
+            f"(latest edition kept): {shown}"
+        )
+    return best, notes
+
+
+def build_panel_rows(
+    offenses: Sequence[Mapping[str, object]], foreign: Sequence[Mapping[str, object]]
+) -> tuple[list[dict[str, object]], list[str]]:
+    """staged → long panel rows (iso3, year, unit, category, group, metric, value, source).
+
+    - 全体: category = penal_code / juyo / kyoaku / theft と、other_penal = 刑法犯総数 − 重要犯罪
+      （設計書の「それ以外の刑法犯」）。group = total。
+    - 外国人: category = penal_code / special_law、group = foreign_rainichi / foreign_other。
+      表の「総数」（両者の和）は全体の total と紛れるので載せない。
+    同じ年が複数年版にあるときは最新年版を採り、旧版と値が違うセルは notes に出す。
+    """
+    used = [r for r in offenses if r["crime_code"] in CATEGORY_BY_CODE]
+    best, notes = _latest(used, ("year", "unit", "crime_code"), PANEL_METRICS, "offenses")
+    cells: dict[tuple[int, str, str], Mapping[str, object]] = {}
+    for (year, unit, code), r in best.items():
+        cells[(int(str(year)), str(unit), CATEGORY_BY_CODE[str(code)])] = r
+    out: list[dict[str, object]] = []
+
+    def emit(year: int, unit: str, category: str, group: str, metric: str, value: int) -> None:
+        out.append(
+            {
+                "iso3": "JPN",
+                "year": year,
+                "unit": unit,
+                "category": category,
+                "group": group,
+                "metric": metric,
+                "value": value,
+                "source": SOURCE,
+            }
+        )
+
+    for (year, unit, category), r in cells.items():
+        for metric in PANEL_METRICS:
+            emit(year, unit, category, "total", metric, int(str(r[metric])))
+        juyo = cells.get((year, unit, "juyo"))
+        if category == "penal_code" and juyo is not None:
+            for metric in PANEL_METRICS:
+                rest = int(str(r[metric])) - int(str(juyo[metric]))
+                emit(year, unit, "other_penal", "total", metric, rest)
+
+    f_used = [r for r in foreign if r["group"] != "total"]
+    f_best, f_notes = _latest(f_used, ("year", "law_category", "group"), FOREIGN_METRICS, "foreign")
+    for (year, law, group), r in f_best.items():
+        for metric in FOREIGN_METRICS:
+            emit(int(str(year)), "national", str(law), str(group), metric, int(str(r[metric])))
+
+    out.sort(
+        key=lambda r: tuple(str(r[k]) for k in ("year", "unit", "category", "group", "metric"))
+    )
+    return out, notes + f_notes

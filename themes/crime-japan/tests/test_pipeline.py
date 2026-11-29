@@ -1,8 +1,18 @@
+from types import SimpleNamespace
+
 import pytest
 
 from socioscope_core.core.pipeline import Context, Stage
 from socioscope_core.testing.fakes import FakeFetcher, InMemoryRawStore, InMemoryTableStore
-from theme_crime_japan.pipeline import PANEL_COLUMNS, PANEL_TABLE, THEME, build_panel
+from theme_crime_japan import npa
+from theme_crime_japan.pipeline import (
+    FOREIGN_TABLE,
+    OFFENSES_TABLE,
+    PANEL_COLUMNS,
+    PANEL_TABLE,
+    THEME,
+    build_panel,
+)
 from theme_crime_japan.wiring import PIPELINE
 
 
@@ -36,16 +46,157 @@ def test_theme_is_discoverable_through_the_entry_point() -> None:
     assert discover_themes()["crime-japan"] is PIPELINE
 
 
-@pytest.mark.parametrize("stage", [Stage.FETCH, Stage.STAGE, Stage.MART])
-def test_stages_without_a_source_write_nothing_and_say_why(stage: Stage) -> None:
-    ctx = make_ctx()
-    result = PIPELINE.run(stage, ctx)
+def npa_ctx(fx: SimpleNamespace, **extra: bytes) -> Context:
+    """Fetcher that serves the 令和 7 年版 workbooks (xlsx built in-test); H30 is not served."""
+    responses = {
+        npa.url("R07", "offenses"): fx.xlsx_bytes(fx.offense_sheets()),
+        npa.url("R07", "foreign"): fx.xlsx_bytes(fx.foreign_sheet(129)),
+    }
+    responses.update(extra)
+    return Context(
+        fetcher=FakeFetcher(responses), raw=InMemoryRawStore(), tables=InMemoryTableStore()
+    )
 
-    assert result.stage == stage
-    assert result.written == () and result.skipped == ()
-    assert any("no data source adopted" in n for n in result.notes)
-    assert ctx.raw.records() == [] and ctx.tables.list_tables() == []
+
+def test_fetch_stores_each_workbook_with_licence_and_reports_unavailable_editions(
+    fx: SimpleNamespace,
+) -> None:
+    ctx = npa_ctx(fx)
+
+    result = PIPELINE.run(Stage.FETCH, ctx)
+
+    assert result.written == (
+        "crime-japan/npa_hanzai_tokei/R07_003.xlsx",
+        "crime-japan/npa_hanzai_tokei/R07_129.xlsx",
+    )
+    assert [s.split(":")[0] for s in result.skipped] == ["H30_003.xls", "H30_131.xls"]
+    records = ctx.raw.records()
+    assert [r.name for r in records] == ["R07_003.xlsx", "R07_129.xlsx"]
+    assert {r.license for r in records} == {"PDL1.0（出典：警察庁ウェブサイト）"}
+    assert records[0].url == "https://www.npa.go.jp/toukei/soubunkan/R07/excel/R07_003.xlsx"
+    assert all(len(r.sha256) == 64 for r in records)
+
+
+def test_fetch_does_not_store_a_payload_that_is_not_excel(fx: SimpleNamespace) -> None:
+    ctx = npa_ctx(fx, **{npa.url("R07", "foreign"): b"<html>Access Denied</html>"})
+
+    result = PIPELINE.run(Stage.FETCH, ctx)
+
+    assert "crime-japan/npa_hanzai_tokei/R07_129.xlsx" not in result.written
+    assert any(s.startswith("R07_129.xlsx: non-xlsx payload") for s in result.skipped)
+    assert [r.name for r in ctx.raw.records()] == ["R07_003.xlsx"]
+
+
+def test_stage_writes_offenses_and_foreign_tables(fx: SimpleNamespace) -> None:
+    ctx = npa_ctx(fx)
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == (OFFENSES_TABLE, FOREIGN_TABLE)
+    assert OFFENSES_TABLE == "staged/npa/hanzai_tokei_offenses"
+    assert FOREIGN_TABLE == "staged/npa/hanzai_tokei_foreign"
+    assert [s.split(":")[0] for s in result.skipped] == ["H30_003.xls", "H30_131.xls"]
+    offenses = ctx.tables.read_table(OFFENSES_TABLE)
+    assert len(offenses) == 14 * 49
+    assert tuple(offenses[0]) == (
+        "iso3",
+        "year",
+        "unit",
+        "crime_code",
+        "crime_label",
+        "recognized_cases",
+        "cleared_cases",
+        "clearance_rate_pct",
+        "arrested_persons",
+        "arrested_female",
+        "arrested_juvenile",
+        "arrested_juvenile_female",
+        "edition",
+        "table_no",
+        "source",
+    )
+    foreign = ctx.tables.read_table(FOREIGN_TABLE)
+    assert len(foreign) == 12
+    assert tuple(foreign[0]) == (
+        "iso3",
+        "year",
+        "law_category",
+        "group",
+        "cleared_cases",
+        "arrested_persons",
+        "edition",
+        "table_no",
+        "source",
+    )
+
+
+def test_stage_skips_a_workbook_whose_layout_is_not_recognised(fx: SimpleNamespace) -> None:
+    wrong = fx.xlsx_bytes(fx.foreign_sheet(131))  # another edition's table number
+    ctx = npa_ctx(fx, **{npa.url("R07", "foreign"): wrong})
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == (OFFENSES_TABLE,)
+    assert any(s.startswith("R07_129.xlsx: layout not recognised") for s in result.skipped)
+    assert FOREIGN_TABLE not in ctx.tables.list_tables()
+
+
+def test_stage_without_raw_writes_nothing() -> None:
+    ctx = make_ctx()
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == ()
+    assert len(result.skipped) == 4 and all("raw missing" in s for s in result.skipped)
+    assert ctx.tables.list_tables() == []
+
+
+def test_mart_builds_the_panel_from_staged(fx: SimpleNamespace) -> None:
+    ctx = npa_ctx(fx)
+    PIPELINE.run(Stage.FETCH, ctx)
+    PIPELINE.run(Stage.STAGE, ctx)
+
+    result = PIPELINE.run(Stage.MART, ctx)
+
+    assert result.written == (PANEL_TABLE,) and result.notes == ()
+    panel = ctx.tables.read_table(PANEL_TABLE)
+    assert tuple(panel[0]) == PANEL_COLUMNS
+    # 5 categories × 3 metrics × (2 national years + 47 prefectures)
+    # + 外国人 2 法 × 2 群 × 2 指標 × 2 年
+    assert len(panel) == 5 * 3 * 49 + 16
+    assert {r["category"] for r in panel} == {
+        "penal_code",
+        "juyo",
+        "kyoaku",
+        "theft",
+        "other_penal",
+        "special_law",
+    }
+    assert panel == build_panel(panel)
+
+
+def test_mart_without_staged_writes_no_empty_panel() -> None:
+    ctx = make_ctx()
+
+    result = PIPELINE.run(Stage.MART, ctx)
+
+    assert result.written == ()
+    assert any("staged missing" in s for s in result.skipped)
     assert PANEL_TABLE not in ctx.tables.list_tables()
+
+
+def test_source_filter_leaves_other_sources_alone(fx: SimpleNamespace) -> None:
+    base = npa_ctx(fx)
+    ctx = Context(
+        fetcher=base.fetcher, raw=base.raw, tables=base.tables, sources=frozenset({"other"})
+    )
+
+    for stage in (Stage.FETCH, Stage.STAGE, Stage.MART):
+        result = PIPELINE.run(stage, ctx)
+        assert result.written == () and result.skipped == ()
+    assert ctx.raw.records() == []
 
 
 def test_build_panel_sorts_by_key_and_keeps_only_panel_columns() -> None:

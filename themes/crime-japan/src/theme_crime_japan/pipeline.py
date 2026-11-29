@@ -1,12 +1,14 @@
 """fetch -> stage -> mart for crime-japan. All I/O goes through ports.
 
-No data source is wired yet (design/themes/crime-japan.md lists the candidates; every one is
-still "候補" in design/data-sources.md until `/new-source` checks its licence and tables). Each
-source gets its own pure-transform module plus a ``# ---- <source>`` block here; sources stay
-independent so a missing raw is reported in ``skipped`` and the others still run.
+Each source gets its own pure-transform module (``npa.py`` …) plus a ``# ---- <source>`` block
+here; sources stay independent so a missing raw is reported in ``skipped`` and the others still
+run. Sources are adopted one by one after `/new-source` checks licence and tables
+(design/data-sources.md); the remaining candidates are listed in design/themes/crime-japan.md.
 """
 
 from socioscope_core.core.pipeline import Context, Stage, StageResult
+from socioscope_core.ports.fetcher import FetchError
+from theme_crime_japan import npa
 
 THEME = "crime-japan"
 PANEL_TABLE = "marts/crime_japan_panel"
@@ -41,18 +43,106 @@ def build_panel(rows: list[dict[str, object]]) -> list[dict[str, object]]:
     return out
 
 
-_NO_SOURCE = f"{THEME}: no data source adopted yet (see design/themes/crime-japan.md)"
-
-
 def fetch(ctx: Context) -> StageResult:
-    return StageResult(stage=Stage.FETCH, notes=(_NO_SOURCE,))
+    written: list[str] = []
+    skipped: list[str] = []
+    written, skipped = _fetch_npa(ctx, written, skipped)
+    return StageResult(stage=Stage.FETCH, written=tuple(written), skipped=tuple(skipped))
 
 
 def stage(ctx: Context) -> StageResult:
-    return StageResult(stage=Stage.STAGE, notes=(_NO_SOURCE,))
+    written: list[str] = []
+    skipped: list[str] = []
+    written, skipped = _stage_npa(ctx, written, skipped)
+    return StageResult(stage=Stage.STAGE, written=tuple(written), skipped=tuple(skipped))
 
 
 def mart(ctx: Context) -> StageResult:
-    # An empty Parquet has no columns and DuckDB cannot read it, so nothing is written until a
-    # source produces rows.
-    return StageResult(stage=Stage.MART, notes=(_NO_SOURCE,))
+    # An empty Parquet has no columns and DuckDB cannot read it, so the panel is written only
+    # when a source produced rows.
+    written: list[str] = []
+    skipped: list[str] = []
+    notes: list[str] = []
+    rows: list[dict[str, object]] = []
+    rows, skipped, notes = _mart_npa(ctx, rows, skipped, notes)
+    if rows:
+        ctx.tables.write_table(PANEL_TABLE, build_panel(rows))
+        written.append(PANEL_TABLE)
+    return StageResult(
+        stage=Stage.MART, written=tuple(written), skipped=tuple(skipped), notes=tuple(notes)
+    )
+
+
+# ---- npa_hanzai_tokei: 警察庁 犯罪統計書（表 3、年次別 外国人）------------------------------
+
+OFFENSES_TABLE = "staged/npa/hanzai_tokei_offenses"
+FOREIGN_TABLE = "staged/npa/hanzai_tokei_foreign"
+_NPA_TABLES = {"offenses": OFFENSES_TABLE, "foreign": FOREIGN_TABLE}
+
+
+def _fetch_npa(ctx: Context, written: list[str], skipped: list[str]) -> tuple[list[str], list[str]]:
+    if not ctx.wants(npa.SOURCE):
+        return written, skipped
+    for edition in sorted(npa.EDITIONS, key=lambda e: npa.EDITIONS[e].year, reverse=True):
+        for key in npa.KEYS:
+            url, name = npa.url(edition, key), npa.raw_name(edition, key)
+            try:
+                payload = ctx.fetcher.fetch(url)
+            except FetchError as e:
+                skipped.append(f"{name}: {e}")
+                continue
+            if not payload.startswith(npa.magic(edition)):
+                # An error page served with HTTP 200 must not enter raw / the manifest.
+                skipped.append(f"{name}: non-{npa.EDITIONS[edition].ext} payload")
+                continue
+            rec = ctx.raw.put(
+                theme=THEME,
+                source=npa.SOURCE,
+                name=name,
+                url=url,
+                license=npa.LICENSE,
+                payload=payload,
+            )
+            written.append(rec.relative_path)
+    return written, skipped
+
+
+def _stage_npa(ctx: Context, written: list[str], skipped: list[str]) -> tuple[list[str], list[str]]:
+    if not ctx.wants(npa.SOURCE):
+        return written, skipped
+    staged: dict[str, list[dict[str, object]]] = {key: [] for key in npa.KEYS}
+    for edition in sorted(npa.EDITIONS, key=lambda e: npa.EDITIONS[e].year, reverse=True):
+        for key in npa.KEYS:
+            name = npa.raw_name(edition, key)
+            payload = ctx.raw.get(theme=THEME, source=npa.SOURCE, name=name)
+            if payload is None:
+                skipped.append(f"{name}: raw missing (run fetch)")
+                continue
+            try:
+                sheets = npa.workbook_sheets(payload, npa.EDITIONS[edition].ext)
+                parse = npa.parse_offenses if key == "offenses" else npa.parse_foreign
+                staged[key] += parse(sheets, edition)
+            except ValueError as e:
+                skipped.append(f"{name}: layout not recognised ({e})")
+    for key in npa.KEYS:
+        if staged[key]:
+            ctx.tables.write_table(_NPA_TABLES[key], staged[key])
+            written.append(_NPA_TABLES[key])
+    return written, skipped
+
+
+def _mart_npa(
+    ctx: Context, rows: list[dict[str, object]], skipped: list[str], notes: list[str]
+) -> tuple[list[dict[str, object]], list[str], list[str]]:
+    if not ctx.wants(npa.SOURCE):
+        return rows, skipped, notes
+    tables = set(ctx.tables.list_tables())
+    inputs: dict[str, list[dict[str, object]]] = {}
+    for key in npa.KEYS:
+        if _NPA_TABLES[key] in tables:
+            inputs[key] = ctx.tables.read_table(_NPA_TABLES[key])
+        else:
+            inputs[key] = []
+            skipped.append(f"{_NPA_TABLES[key]}: staged missing (run stage)")
+    new_rows, new_notes = npa.build_panel_rows(inputs["offenses"], inputs["foreign"])
+    return rows + new_rows, skipped, notes + new_notes

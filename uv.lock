@@ -2057,18 +2057,22 @@ name = "theme-crime-japan"
 version = "0.1.0"
 source = { editable = "themes/crime-japan" }
 dependencies = [
+    { name = "openpyxl" },
     { name = "polars" },
     { name = "pyarrow" },
     { name = "pydantic" },
     { name = "socioscope-core" },
+    { name = "xlrd" },
 ]
 
 [package.metadata]
 requires-dist = [
+    { name = "openpyxl", specifier = ">=3.1" },
     { name = "polars", specifier = ">=1.0" },
     { name = "pyarrow", specifier = ">=17" },
     { name = "pydantic", specifier = ">=2.9" },
     { name = "socioscope-core", editable = "packages/core" },
+    { name = "xlrd", specifier = ">=2.0" },
 ]
 
 [[package]]
