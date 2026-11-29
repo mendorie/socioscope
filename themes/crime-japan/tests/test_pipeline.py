@@ -23,6 +23,7 @@ from theme_crime_japan.pipeline import (
     THEME,
     ZAIRYU_AGE_TABLE,
     ZAIRYU_PREF_TABLE,
+    ZAIRYU_STATUS_AGE_TABLE,
     ZAIRYU_TABLE,
     build_panel,
 )
@@ -80,6 +81,8 @@ def others() -> list[str]:
     names += [jinsui.raw_name(k) for k in jinsui_keys()]
     names += [zairyu.age_raw_name(y) for y in zairyu.age_years()]
     names += [zairyu.pref_raw_name(y) for y in zairyu.pref_years()]
+    # 資格 × 年齢のテーブルデータ。2024・2025 年末は都道府県別と同じファイルなので 1 回だけ
+    names += [zairyu.status_raw_name(y) for y in zairyu.status_years() if y < 2024]
     return sorted(names + [zairyu.raw_name(y) for y in zairyu.years()])
 
 
@@ -817,10 +820,22 @@ def test_other_population_tables_do_not_depend_on_the_prefecture_files(
 # ---- estat_zairyu: e-Stat 在留外国人統計 第 1 表（各年末の在留外国人数）-----------------------
 
 
+_TABLE_DATA_BYTES: dict[int, bytes] = {}
+
+
+def table_data_bytes(fx: SimpleNamespace, zfx: SimpleNamespace, year: int) -> bytes:
+    """The table-data workbook of one year (built once: the builders are deterministic)."""
+    if year not in _TABLE_DATA_BYTES:
+        _TABLE_DATA_BYTES[year] = fx.xlsx_bytes(zfx.table_data(year))
+    return _TABLE_DATA_BYTES[year]
+
+
 def zairyu_ctx(fx: SimpleNamespace, zfx: SimpleNamespace, **extra: bytes) -> Context:
     responses = {zairyu.url(y): fx.xlsx_bytes(sheets) for y, sheets in zfx.books().items()}
     responses |= {zairyu.age_url(y): fx.xlsx_bytes(b) for y, b in zfx.age_books().items()}
     responses |= {zairyu.pref_url(y): fx.xlsx_bytes(b) for y, b in zfx.pref_books().items()}
+    # テーブルデータ（2024・2025 年末は都道府県別と同じ URL。両方の集計に合うファイルで上書きする）
+    responses |= {zairyu.status_url(y): table_data_bytes(fx, zfx, y) for y in zairyu.status_years()}
     responses.update(extra)
     return Context(
         fetcher=FakeFetcher(responses),
@@ -842,12 +857,16 @@ def test_fetch_stores_the_foreign_resident_files_once(
         *(f"crime-japan/estat_zairyu/{zairyu.raw_name(y)}" for y in zairyu.years()),
         *(f"crime-japan/estat_zairyu/{zairyu.age_raw_name(y)}" for y in zairyu.age_years()),
         *(f"crime-japan/estat_zairyu/{zairyu.pref_raw_name(y)}" for y in zairyu.pref_years()),
+        *(f"crime-japan/estat_zairyu/zairyu_table_data_{y}_12.xlsx" for y in range(2016, 2024)),
     )
     assert result.skipped == () and again.written == ()
-    assert len(ctx.fetcher.requested) == 14 + 10 + 14
+    # 2024・2025 年末のテーブルデータは都道府県別と同じファイル: 取得も raw も 1 回だけ
+    assert len(ctx.fetcher.requested) == 14 + 10 + 14 + 8
+    assert any("46 already in raw" in n for n in again.notes)
     urls = [r.url for r in ctx.raw.records()]
     assert urls[14:24] == [zairyu.age_url(y) for y in range(2016, 2026)]
-    assert urls[24:] == [zairyu.pref_url(y) for y in range(2012, 2026)]
+    assert urls[24:38] == [zairyu.pref_url(y) for y in range(2012, 2026)]
+    assert urls[38:] == [zairyu.status_url(y) for y in range(2016, 2024)]
     assert {r.license for r in ctx.raw.records()} == {zairyu.LICENSE}
 
 
@@ -859,7 +878,7 @@ def test_fetch_does_not_store_a_foreign_resident_payload_that_is_not_xlsx(
     result = PIPELINE.run(Stage.FETCH, ctx)
 
     assert any(s.startswith("zairyu_2020_12.xlsx: non-xlsx payload") for s in result.skipped)
-    assert len(ctx.raw.records()) == 13 + 10 + 14
+    assert len(ctx.raw.records()) == 13 + 10 + 14 + 8
 
 
 def test_stage_writes_one_row_per_year_end(fx: SimpleNamespace, zfx: SimpleNamespace) -> None:
@@ -868,7 +887,12 @@ def test_stage_writes_one_row_per_year_end(fx: SimpleNamespace, zfx: SimpleNames
 
     result = PIPELINE.run(Stage.STAGE, ctx)
 
-    assert result.written == (ZAIRYU_TABLE, ZAIRYU_AGE_TABLE, ZAIRYU_PREF_TABLE)
+    assert result.written == (
+        ZAIRYU_TABLE,
+        ZAIRYU_AGE_TABLE,
+        ZAIRYU_PREF_TABLE,
+        ZAIRYU_STATUS_AGE_TABLE,
+    )
     assert result.skipped == ()
     assert ZAIRYU_TABLE == "staged/estat/zairyu_national"
     rows = ctx.tables.read_table(ZAIRYU_TABLE)
@@ -949,7 +973,12 @@ def test_stage_leaves_out_a_year_whose_age_table_cannot_be_read(
 
     result = PIPELINE.run(Stage.STAGE, ctx)
 
-    assert result.written == (ZAIRYU_TABLE, ZAIRYU_AGE_TABLE, ZAIRYU_PREF_TABLE)
+    assert result.written == (
+        ZAIRYU_TABLE,
+        ZAIRYU_AGE_TABLE,
+        ZAIRYU_PREF_TABLE,
+        ZAIRYU_STATUS_AGE_TABLE,
+    )
     assert any(
         s.startswith("zairyu_age_2024_12.xlsx: layout not recognised") for s in result.skipped
     )
@@ -1031,7 +1060,12 @@ def test_stage_leaves_out_a_year_whose_prefecture_table_cannot_be_read(
 
     result = PIPELINE.run(Stage.STAGE, ctx)
 
-    assert result.written == (ZAIRYU_TABLE, ZAIRYU_AGE_TABLE, ZAIRYU_PREF_TABLE)
+    assert result.written == (
+        ZAIRYU_TABLE,
+        ZAIRYU_AGE_TABLE,
+        ZAIRYU_PREF_TABLE,
+        ZAIRYU_STATUS_AGE_TABLE,
+    )
     for year in (2014, 2024):
         assert any(
             s.startswith(f"zairyu_pref_{year}_12.xlsx: layout not recognised")
@@ -1096,6 +1130,127 @@ def test_other_foreign_resident_tables_do_not_depend_on_the_prefecture_files(
     for table in (ZAIRYU_TABLE, ZAIRYU_AGE_TABLE, PANEL_TABLE):
         assert full.tables.read_table(table) == partial.tables.read_table(table)
     assert {r["unit"] for r in full.tables.read_table(PANEL_TABLE)} == {"national"}
+
+
+# 在留資格 × 性別 × 年齢（テーブルデータ、2016–2025 年末）
+
+
+def staged_status(ctx: Context) -> list[dict[str, object]]:
+    return ctx.tables.read_table(ZAIRYU_STATUS_AGE_TABLE)
+
+
+def test_stage_writes_the_foreign_residents_by_status_and_age_table(
+    fx: SimpleNamespace, zfx: SimpleNamespace
+) -> None:
+    ctx = zairyu_ctx(fx, zfx)
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert ZAIRYU_STATUS_AGE_TABLE == "staged/estat/zairyu_status_age"
+    assert result.written[-1] == ZAIRYU_STATUS_AGE_TABLE and result.skipped == ()
+    rows = staged_status(ctx)
+    assert tuple(rows[0]) == zairyu.STATUS_AGE_COLUMNS
+    assert sorted({int(str(r["year"])) for r in rows}) == list(range(2016, 2026))
+    assert [r["year"] for r in rows] == sorted(int(str(r["year"])) for r in rows)
+    for year in range(2016, 2026):
+        total = sum(int(str(r["foreign_residents"])) for r in rows if r["year"] == year)
+        assert total == zfx.total(year)
+    # 都道府県別（2024・2025 年末は同じファイル）はそのまま
+    assert len(ctx.tables.read_table(ZAIRYU_PREF_TABLE)) == 14 * 48
+
+
+def shifted_table_data(fx: SimpleNamespace, zfx: SimpleNamespace, year: int) -> bytes:
+    """テーブルデータの 1 行の年齢を 14 歳 → 15 歳に変える（総数・都道府県別は変わらない）。"""
+    sheets = zfx.table_data(year)
+    rows = sheets[zfx.TABLE_DATA_SHEETS[year][1]]
+    age, band = rows[0].index("年齢"), rows[0].index("年齢（５歳階級）")
+    hit = next(r for r in rows[1:] if r[age] == "14歳")
+    hit[age], hit[band] = "15歳", "04_15～19歳"
+    return fx.xlsx_bytes(sheets)
+
+
+def test_stage_leaves_out_a_status_year_that_disagrees_with_the_age_table(
+    fx: SimpleNamespace, zfx: SimpleNamespace
+) -> None:
+    ctx = zairyu_ctx(fx, zfx, **{zairyu.status_url(2024): shifted_table_data(fx, zfx, 2024)})
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert len(result.skipped) == 1
+    assert result.skipped[0].startswith(
+        "zairyu_pref_2024_12.xlsx: zairyu_status_age: check failed, year not written"
+    )
+    assert "10-14" in result.skipped[0] and "15-19" in result.skipped[0]
+    assert {r["year"] for r in staged_status(ctx)} == set(range(2016, 2026)) - {2024}
+    # 同じファイルから作る都道府県別の 2024 年末は、都道府県の和が合うので書かれる
+    assert 2024 in {r["year"] for r in ctx.tables.read_table(ZAIRYU_PREF_TABLE)}
+
+
+def test_stage_leaves_out_a_status_year_that_disagrees_with_the_year_end_total(
+    fx: SimpleNamespace, zfx: SimpleNamespace
+) -> None:
+    sheets = zfx.table_data(2017)
+    sheets["平成28年末"] = sheets.pop("平成29年末")  # 2017 年末の数を 2016 年末のファイルとして出す
+    ctx = zairyu_ctx(fx, zfx, **{zairyu.status_url(2016): fx.xlsx_bytes(sheets)})
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert [s.split(" (")[0] for s in result.skipped] == [
+        "zairyu_table_data_2016_12.xlsx: zairyu_status_age: check failed, year not written"
+    ]
+    assert "第 1 表" in result.skipped[0]
+    assert 2016 not in {r["year"] for r in staged_status(ctx)}
+
+
+def test_stage_leaves_out_a_status_year_without_the_age_table_or_the_year_end_total(
+    fx: SimpleNamespace, zfx: SimpleNamespace
+) -> None:
+    broken = {zairyu.age_url(2018): b"<html></html>", zairyu.url(2021): b"<html></html>"}
+    ctx = zairyu_ctx(fx, zfx, **broken)
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    for year in (2018, 2021):
+        assert any(
+            s.startswith(f"zairyu_table_data_{year}_12.xlsx: zairyu_status_age: check failed")
+            for s in result.skipped
+        )
+    assert {r["year"] for r in staged_status(ctx)} == set(range(2016, 2026)) - {2018, 2021}
+
+
+def test_stage_leaves_out_a_status_year_whose_table_data_cannot_be_read(
+    fx: SimpleNamespace, zfx: SimpleNamespace
+) -> None:
+    sheets = zfx.table_data(2022)
+    for r in sheets["ページ1_1"][1:]:
+        r[1] = str(r[1]).replace("35：永住者", "35：永住")
+    ctx = zairyu_ctx(fx, zfx, **{zairyu.status_url(2022): fx.xlsx_bytes(sheets)})
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert [s.split(" (")[0] for s in result.skipped] == [
+        "zairyu_table_data_2022_12.xlsx: zairyu_status_age: layout not recognised"
+    ]
+    assert {r["year"] for r in staged_status(ctx)} == set(range(2016, 2026)) - {2022}
+
+
+def test_other_foreign_resident_tables_do_not_depend_on_the_older_table_data(
+    fx: SimpleNamespace, zfx: SimpleNamespace
+) -> None:
+    missing = {zairyu.status_url(y): b"<html></html>" for y in range(2016, 2024)}
+    full, partial = zairyu_ctx(fx, zfx), zairyu_ctx(fx, zfx, **missing)
+    for ctx in (full, partial):
+        for stage in (Stage.FETCH, Stage.STAGE, Stage.MART):
+            PIPELINE.run(stage, ctx)
+
+    assert {r["year"] for r in staged_status(partial)} == {2024, 2025}
+    for table in (ZAIRYU_TABLE, ZAIRYU_AGE_TABLE, ZAIRYU_PREF_TABLE, PANEL_TABLE):
+        assert full.tables.read_table(table) == partial.tables.read_table(table)
 
 
 # ---- npa_sotai: 警察庁 組織犯罪の情勢 図表 3-10（在留資格別検挙人員）--------------------------

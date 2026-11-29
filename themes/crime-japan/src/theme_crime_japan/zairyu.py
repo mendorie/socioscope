@@ -28,11 +28,19 @@ Licence, URLs and what was checked in the real files: design/data-sources.md（e
 - city（2021 年末以降の市区町村別の表）: コードが ``NN000`` の行が都道府県。
 - table_data（2024 年末以降「在留外国人統計テーブルデータ」、約 20 MB）: 1 行 = 国籍 × 在留資格 ×
   性別 × 年齢 × 都道府県。都道府県で合計する。ピボットのシート（キャッシュ値）は読まない。
-  このファイルだけはシート全体をメモリに載せず、``parse_pref_table_data`` が bytes から流し
-  読みする。
+  このファイルだけはシート全体をメモリに載せず、``read_table_data`` が bytes から流し読みする
+  （``parse_pref_table_data`` = 読み ＋ ``pref_rows_from_table_data``）。
 
 どの様式も 47 都道府県と「未定・不詳」が 1 回ずつ。和は第 1 表の総数と照合する
 （``check_pref_total``）。
+
+在留資格 × 性別 × 年齢（各歳）の全国計（R3b: 14 歳の実数、来日外国人／定着居住者の分母）は、
+同じ「テーブルデータ」の 2016–2025 年末（``STATUS_FILES``）から ``read_table_data`` →
+``status_age_rows`` で作る。1 回の流し読みで都道府県別と資格 × 性別 × 年齢の両方を数える
+（``TableData``）。様式は年で違う（列の順、シート名、年齢・性別の表記。``_TABLE_DATA_HEADS``
+ほか）。
+検算は ``check_status_age_total``（第 1 表の総数）と ``check_status_age_against_age``（年齢 ×
+男女別の表）。
 """
 
 import io
@@ -137,6 +145,38 @@ PREF_COLUMNS: tuple[str, ...] = (
 )
 PREF_UNKNOWN = "unknown"
 
+# 年末（12 月末）の「在留外国人統計テーブルデータ」（国籍・地域 × 在留資格 × 性別 × 年齢各歳 ×
+# 都道府県）。在留資格 × 性別 × 年齢の全国計に使う。2024・2025 年末は PREF_FILES と同じファイル。
+STATUS_FILES: dict[int, File] = {
+    2016: File("000040281956", 0),
+    2017: File("000040281959", 0),
+    2018: File("000040281962", 0),
+    2019: File("000032257717", 0),
+    2020: File("000032104608", 0),
+    2021: File("000032213277", 0),
+    2022: File("000040068664", 0),
+    2023: File("000040186956", 0),
+    2024: File("000040292372", 0),
+    2025: File("000040472265", 0),
+}
+
+STATUS_AGE_COLUMNS: tuple[str, ...] = (
+    "iso3",
+    "year",
+    "as_of",
+    "status",  # 在留資格の名称（表記のまま。NFKC・空白除去だけ）
+    "status_code",  # 表のコード（"35" など）
+    "sex",  # male / female / other
+    "age",  # 各歳。上端の階級はその下限。年齢不詳は NULL
+    "age_open",  # True = 「◯歳以上」の階級（age はその下限）
+    "age_unknown",  # True = 年齢不詳（age は NULL）
+    "foreign_residents",
+    "file",
+    "source",
+)
+# R3b の「定着居住者」の 3 資格。どの年の表にもこの名称で載っていること（無ければ止める）。
+SETTLED_STATUSES: tuple[str, ...] = ("永住者", "永住者の配偶者等", "特別永住者")
+
 _REGIONS_WIDE = ("アジア", "ヨーロッパ", "アフリカ", "北米", "南米", "オセアニア", "無国籍")
 _REGIONS_LONG = (
     "アジア",
@@ -190,6 +230,24 @@ def pref_url(year: int) -> str:
 
 def pref_raw_name(year: int) -> str:
     return f"zairyu_pref_{year}_12.xlsx"
+
+
+def status_years() -> tuple[int, ...]:
+    return tuple(STATUS_FILES)
+
+
+def status_url(year: int) -> str:
+    f = STATUS_FILES[year]
+    return f"{BASE}?statInfId={f.stat_inf_id}&fileKind={f.file_kind}"
+
+
+def status_raw_name(year: int) -> str:
+    """The raw name of the year's テーブルデータ. A file that is already fetched for the
+    prefecture table (same statInfId) keeps that raw name, so it is stored once."""
+    pref = PREF_FILES.get(year)
+    if pref is not None and pref.stat_inf_id == STATUS_FILES[year].stat_inf_id:
+        return pref_raw_name(year)
+    return f"zairyu_table_data_{year}_12.xlsx"
 
 
 # ---- helpers ---------------------------------------------------------------------------
@@ -726,57 +784,95 @@ def parse_pref(year: int, sheets: Mapping[str, Rows]) -> list[dict[str, object]]
     return _pref_rows(year, counts, total, f"{year} {name}")
 
 
-_TABLE_DATA_HEAD = (
-    "国籍・地域",
-    "在留資格",
-    "性別",
-    "年齢(5歳階級)",
-    "年齢",
-    "都道府県",
-    "在留外国人数",
+# テーブルデータの見出し（NFKC・空白なし）。実ファイル 10 件で見た 3 通り。
+_TD_NATIONALITY, _TD_STATUS, _TD_SEX, _TD_AGE = "国籍・地域", "在留資格", "性別", "年齢"
+_TD_BAND, _TD_PREF, _TD_VALUE = "年齢(5歳階級)", "都道府県", "在留外国人数"
+_TABLE_DATA_HEADS: tuple[tuple[str, ...], ...] = (
+    (_TD_NATIONALITY, _TD_STATUS, _TD_SEX, _TD_AGE, _TD_PREF, _TD_VALUE),  # 2016–2018 年末
+    (_TD_NATIONALITY, _TD_STATUS, _TD_AGE, _TD_SEX, _TD_PREF, _TD_VALUE),  # 2019–2023 年末
+    (_TD_NATIONALITY, _TD_STATUS, _TD_SEX, _TD_BAND, _TD_AGE, _TD_PREF, _TD_VALUE),  # 2024 年末〜
 )
-_TABLE_DATA_PIVOT = "PVT"
+_TABLE_DATA_PIVOTS = ("PVT", "ピボットテーブル")  # Excel が保存したキャッシュ値。読まない
+# データのシート名。2018 年末までと 2024 年末からは時点（年を確かめる）、その間は年が入らない。
+_TABLE_DATA_SHEETS = ("ページ1_1", "基データ", "page")
+_HEISEI = 1988
+
+_Cell = tuple[object, object, object, object]  # 在留資格・性別・年齢・年齢（5 歳階級）のセルの値
 
 
-def _sum_table_data(rows: Iterable[Sequence[object]], where: str) -> dict[str, int]:
-    """テーブルデータの行（見出し＋ 国籍 × 在留資格 × 性別 × 年齢 × 都道府県）→ unit ごとの和。"""
+@dataclass(frozen=True)
+class TableData:
+    """テーブルデータ 1 ファイルを 1 回読んで数えたもの。キーは表のセルの値のまま（正規化と
+    検算は ``pref_rows_from_table_data`` / ``status_age_rows`` が別々に行う）。"""
+
+    year: int
+    sheet: str
+    by_pref: Mapping[object, int]  # 都道府県のセル -> 人
+    by_cell: Mapping[_Cell, int]  # (在留資格, 性別, 年齢, 5 歳階級 or None) -> 人
+
+
+def _sum_table_data(
+    rows: Iterable[Sequence[object]], where: str
+) -> tuple[dict[object, int], dict[_Cell, int]]:
+    """テーブルデータの行（見出し＋ 国籍 × 在留資格 × 性別 × 年齢 × 都道府県）→ 都道府県ごとの和と
+    在留資格 × 性別 × 年齢ごとの和。30〜47 万行あるので、行ごとには足すだけにする。"""
     it = iter(rows)
     head = tuple(_nfkc(c) for c in next(it, ()))
-    if head != _TABLE_DATA_HEAD:
+    while head and not head[-1]:
+        head = head[:-1]
+    if head not in _TABLE_DATA_HEADS:
         msg = f"{where}: header columns changed ({head})"
         raise ValueError(msg)
-    pref_col, value_col = len(head) - 2, len(head) - 1
-    units: dict[object, str] = {}  # label as printed -> unit（47 万行あるので 1 回だけ正規化する）
-    counts: dict[str, int] = {}
+    status_col, sex_col, age_col = (head.index(h) for h in (_TD_STATUS, _TD_SEX, _TD_AGE))
+    band_col = head.index(_TD_BAND) if _TD_BAND in head else None
+    pref_col, value_col = head.index(_TD_PREF), head.index(_TD_VALUE)
+    by_pref: dict[object, int] = {}
+    by_cell: dict[_Cell, int] = {}
     for n, r in enumerate(it, start=2):
         if not any(c is not None for c in r):
             continue
-        label, value = _cell(r, pref_col), _cell(r, value_col)
-        unit = units.get(label)
-        if unit is None:
-            if _nfkc(label) == f"{_UNKNOWN_CODE}:{_UNKNOWN_LABEL}":
-                unit = PREF_UNKNOWN
-            else:
-                unit = npa.prefecture_unit(label)
-            units[label] = unit
+        value = _cell(r, value_col)
         # bool is an int: the type check is exact on purpose.
         if type(value) is not int or value < 0:
             msg = f"{where}: row {n}: non-integer cell {value!r}"
             raise ValueError(msg)
-        counts[unit] = counts.get(unit, 0) + value
-    return counts
+        pref = _cell(r, pref_col)
+        by_pref[pref] = by_pref.get(pref, 0) + value
+        key = (
+            _cell(r, status_col),
+            _cell(r, sex_col),
+            _cell(r, age_col),
+            None if band_col is None else _cell(r, band_col),
+        )
+        by_cell[key] = by_cell.get(key, 0) + value
+    return by_pref, by_cell
 
 
-def parse_pref_table_data(year: int, payload: bytes) -> list[dict[str, object]]:
-    """「在留外国人統計テーブルデータ」の xlsx（bytes）→ ``parse_pref`` と同じ行。
+def _table_data_sheet(names: Sequence[str], year: int, where: str) -> str:
+    """ピボット以外のシートがちょうど 1 つで、名前が時点ならその年のもの。"""
+    data = [n for n in names if n not in _TABLE_DATA_PIVOTS]
+    if len(data) == 1:
+        if m := re.match(r"^平成(\d{1,2})年末$", _squash(data[0])):
+            named: int | None = _HEISEI + int(m.group(1))
+        else:
+            named = _period_year(data[0])
+        if named == year or (named is None and data[0] in _TABLE_DATA_SHEETS):
+            return data[0]
+    msg = f"{where}: sheets are {list(names)}, expected a pivot and the {year} 年 12月末 data"
+    raise ValueError(msg)
 
-    約 20 MB・47 万行あるので、データのシート（シート名 = 時点）だけを流し読みして都道府県で合計
-    する。ピボットのシート（PVT）は Excel が保存したキャッシュ値なので読まない。表に総数の行は無い
-    （和は ``check_pref_total`` で第 1 表と照合する）。
+
+def read_table_data(year: int, payload: bytes) -> TableData:
+    """「在留外国人統計テーブルデータ」の xlsx（bytes）を 1 回流し読みして数える。
+
+    12〜21 MB・31〜47 万行あるので、データのシートだけを read_only で読み、都道府県別と 在留資格 ×
+    性別 × 年齢別の和だけを持つ。ピボットのシートは Excel が保存したキャッシュ値なので読まない。
+    表に総数の行は無い（和は ``check_pref_total`` / ``check_status_age_total`` で第 1 表と
+    照合する）。
     """
     where = f"{year} テーブルデータ"
-    if PREF_FILES[year].layout != "table_data":
-        msg = f"{where}: the {year} 年末 file is not テーブルデータ"
+    if year not in STATUS_FILES:
+        msg = f"{where}: no テーブルデータ is registered for {year} 年末"
         raise ValueError(msg)
     import openpyxl
 
@@ -786,14 +882,236 @@ def parse_pref_table_data(year: int, payload: bytes) -> list[dict[str, object]]:
         msg = f"{where}: payload is not a readable xlsx"
         raise ValueError(msg) from e
     try:
-        names = [n for n in wb.sheetnames if n != _TABLE_DATA_PIVOT]
-        if len(names) != 1 or _period_year(names[0]) != year:
-            msg = f"{where}: sheets are {wb.sheetnames}, expected PVT and the {year} 年 12月末 data"
-            raise ValueError(msg)
-        counts = _sum_table_data(wb[names[0]].iter_rows(values_only=True), f"{where} {names[0]}")
+        name = _table_data_sheet(wb.sheetnames, year, where)
+        by_pref, by_cell = _sum_table_data(wb[name].iter_rows(values_only=True), f"{where} {name}")
     finally:
         wb.close()
-    return _pref_rows(year, counts, None, f"{where} {names[0]}")
+    return TableData(year=year, sheet=name, by_pref=by_pref, by_cell=by_cell)
+
+
+def pref_rows_from_table_data(data: TableData) -> list[dict[str, object]]:
+    """``TableData`` → ``parse_pref`` と同じ行（47 都道府県 ＋ 未定・不詳）。"""
+    where = f"{data.year} テーブルデータ {data.sheet}"
+    if data.year not in PREF_FILES or PREF_FILES[data.year].layout != "table_data":
+        msg = f"{where}: the {data.year} 年末 prefecture file is not テーブルデータ"
+        raise ValueError(msg)
+    counts: dict[str, int] = {}
+    for label, value in data.by_pref.items():
+        if _nfkc(label) == f"{_UNKNOWN_CODE}:{_UNKNOWN_LABEL}":
+            unit = PREF_UNKNOWN
+        else:
+            unit = npa.prefecture_unit(label)
+        _put_pref(counts, unit, value, where)
+    return _pref_rows(data.year, counts, None, where)
+
+
+def parse_pref_table_data(year: int, payload: bytes) -> list[dict[str, object]]:
+    """「在留外国人統計テーブルデータ」の xlsx（bytes）→ ``parse_pref`` と同じ行。"""
+    if year not in PREF_FILES or PREF_FILES[year].layout != "table_data":
+        msg = f"{year} テーブルデータ: the {year} 年末 prefecture file is not テーブルデータ"
+        raise ValueError(msg)
+    return pref_rows_from_table_data(read_table_data(year, payload))
+
+
+# ---- 在留資格 × 性別 × 年齢（テーブルデータ）-------------------------------------------------
+
+_SEX_LABELS: dict[str, str] = {"1:男": "male", "2:女": "female", "3:その他": "other"}
+_SEX_ORDER = ("male", "female", "other")
+_MAX_AGE = 150
+
+
+def _status(label: object, where: str) -> tuple[str, str]:
+    """「35：永住者」→ (code, 名称)。名称は表記のまま（NFKC と空白除去だけ）。"""
+    m = re.match(r"^(\d{2}):(.+)$", _nfkc(label))
+    if not m:
+        msg = f"{where}: unknown 在留資格 label {label!r}"
+        raise ValueError(msg)
+    return m.group(1), m.group(2)
+
+
+def _sex(label: object, where: str) -> str:
+    """「1:男」「01：男」→ male。コードと名称の組が違えば止める。"""
+    sex = _SEX_LABELS.get(_nfkc(label).removeprefix("0"))
+    if sex is None:
+        msg = f"{where}: unknown 性別 label {label!r}"
+        raise ValueError(msg)
+    return sex
+
+
+def _single_age(label: object, where: str) -> tuple[int | None, bool]:
+    """年齢のセル → (age, age_open)。「43歳」「43」・数値の 43 → (43, False)、「80歳以上」→
+    (80, True)、「不詳」→ (None, False)。"""
+    if type(label) is int:
+        age, is_open = label, False
+    else:
+        s = _nfkc(label)
+        if s == "不詳" and isinstance(label, str):
+            return None, False
+        m = re.match(r"^(\d{1,3})(歳|歳以上)?$", s) if isinstance(label, str) else None
+        if not m:
+            msg = f"{where}: unknown 年齢 label {label!r}"
+            raise ValueError(msg)
+        age, is_open = int(m.group(1)), m.group(2) == "歳以上"
+    if not 0 <= age <= _MAX_AGE:
+        msg = f"{where}: 年齢 {label!r} is out of range"
+        raise ValueError(msg)
+    return age, is_open
+
+
+def _check_band(band: object, age: int | None, is_open: bool, where: str) -> None:
+    """「年齢（５歳階級）」の列（「03_10～14歳」）と各歳が食い違えば止める。"""
+    m = re.match(r"^\d{2}_(.+)$", _nfkc(band))
+    if not m:
+        msg = f"{where}: unknown 年齢（5歳階級） label {band!r}"
+        raise ValueError(msg)
+    lo, hi, label = _band(m.group(1), where)
+    inside = age is not None and lo is not None and lo <= age and (hi is None or age <= hi)
+    if age is None:
+        inside = lo is None
+    if not inside or (is_open and hi is not None):
+        msg = f"{where}: 年齢 {age} is not in its 5 歳階級 {label}"
+        raise ValueError(msg)
+
+
+def status_age_rows(data: TableData) -> list[dict[str, object]]:
+    """``TableData`` → 1 行 = 在留資格 × 性別 × 年齢（各歳）の全国計。人数が 0 の組は行が無い。
+
+    在留資格は表のコードと名称を別の列に持ち、名称はまとめない。上端の階級（「80歳以上」）は
+    age = 下限・age_open = True、年齢不詳は age = NULL・age_unknown = True。2019 年末の表は上端の
+    階級が無く 100 歳を超える各歳が並ぶ（そのまま持つ）。
+    検算: コードと名称が 1 対 1、``SETTLED_STATUSES`` の 3 資格がある、性別のコードと名称が合う、
+    上端の階級は 1 つでそれより上の各歳が無い、5 歳階級の列があれば各歳と合う。
+    """
+    year, where = data.year, f"{data.year} テーブルデータ {data.sheet}"
+    names: dict[str, str] = {}
+    counts: dict[tuple[str, str, int | None, bool], int] = {}
+    for (status_label, sex_label, age_label, band), value in data.by_cell.items():
+        code, name = _status(status_label, where)
+        if names.setdefault(code, name) != name:
+            msg = f"{where}: 在留資格 code {code} has two names ({names[code]} / {name})"
+            raise ValueError(msg)
+        age, is_open = _single_age(age_label, where)
+        if band is not None:
+            _check_band(band, age, is_open, where)
+        key = (code, _sex(sex_label, where), age, is_open)
+        counts[key] = counts.get(key, 0) + value
+    if len(set(names.values())) != len(names):
+        msg = f"{where}: one 在留資格 name is printed under two codes ({sorted(names.items())})"
+        raise ValueError(msg)
+    missing = [s for s in SETTLED_STATUSES if s not in names.values()]
+    if missing:
+        msg = f"{where}: no 在留資格 named {'・'.join(missing)}"
+        raise ValueError(msg)
+    opens = {age for _, _, age, is_open in counts if is_open and age is not None}
+    if len(opens) > 1:
+        msg = f"{where}: {len(opens)} open top age classes ({sorted(opens)})"
+        raise ValueError(msg)
+    top = next(iter(opens), None)
+    if top is not None and any(
+        age is not None and age >= top and not is_open for _, _, age, is_open in counts
+    ):
+        msg = f"{where}: single years of age at or above the open class {top}歳以上"
+        raise ValueError(msg)
+    order = {sex: n for n, sex in enumerate(_SEX_ORDER)}
+    ordered = sorted(
+        counts, key=lambda k: (k[0], order[k[1]], k[2] is None, k[2] if k[2] is not None else 0)
+    )
+    return [
+        {
+            "iso3": "JPN",
+            "year": year,
+            "as_of": f"{year}-12-31",
+            "status": names[code],
+            "status_code": code,
+            "sex": sex,
+            "age": age,
+            "age_open": is_open,
+            "age_unknown": age is None,
+            "foreign_residents": counts[(code, sex, age, is_open)],
+            "file": STATUS_FILES[year].stat_inf_id,
+            "source": SOURCE,
+        }
+        for code, sex, age, is_open in ordered
+    ]
+
+
+def parse_status_age(year: int, payload: bytes) -> list[dict[str, object]]:
+    """テーブルデータの xlsx（bytes）→ ``status_age_rows`` の行。"""
+    return status_age_rows(read_table_data(year, payload))
+
+
+def check_status_age_total(
+    rows: Sequence[Mapping[str, object]], national: Mapping[str, object]
+) -> None:
+    """資格 × 性別 × 年齢の行の和 = 第 1 表（``parse`` の行）の同じ年末の総数。違えば止める。"""
+    years = {int(str(r["year"])) for r in rows}
+    summed = sum(int(str(r["foreign_residents"])) for r in rows)
+    if years != {int(str(national["year"]))} or summed != national["foreign_residents"]:
+        msg = (
+            f"在留外国人 在留資格 × 年齢 {sorted(years)}: 行の和 {summed} != 第 1 表の総数 "
+            f"{national['foreign_residents']}（{national['year']} 年末）"
+        )
+        raise ValueError(msg)
+
+
+_MAX_DIFFS_SHOWN = 12
+
+
+def check_status_age_against_age(
+    rows: Sequence[Mapping[str, object]], age: Sequence[Mapping[str, object]]
+) -> None:
+    """資格 × 性別 × 年齢の行を性別 × 年齢で足したものが、年齢 × 男女別の表（``parse_age`` の行）の
+    同じ年末と完全に一致する。違えば、どの区分でどれだけ違うかを付けて止める。
+
+    年齢別の表の区分に合わせて足す: 各歳は各歳、「80+」などの上端の階級はその下限以上の全部、
+    5 歳階級はその範囲、不詳は不詳。性別 other も比べる。
+    """
+    years, age_years = {int(str(r["year"])) for r in rows}, {int(str(r["year"])) for r in age}
+    if len(years) != 1 or years != age_years:
+        msg = (
+            f"在留外国人 在留資格 × 年齢 {sorted(years)}: the age table is for {sorted(age_years)}"
+        )
+        raise ValueError(msg)
+    where = f"在留外国人 在留資格 × 年齢 {next(iter(years))}"
+    got: dict[tuple[str, int | None], int] = {}
+    opens: set[int] = set()
+    for r in rows:
+        a = None if r["age"] is None else int(str(r["age"]))
+        key = (str(r["sex"]), a)
+        got[key] = got.get(key, 0) + int(str(r["foreign_residents"]))
+        if r["age_open"] and a is not None:
+            opens.add(a)
+    diffs: list[str] = []
+    seen: set[str] = set()
+    for r in age:
+        sex, label = str(r["sex"]), str(r["age_label"])
+        lo = None if r["age_lo"] is None else int(str(r["age_lo"]))
+        hi = None if r["age_hi"] is None else int(str(r["age_hi"]))
+        seen.add(sex)
+        if lo is None:
+            have = got.get((sex, None), 0)
+        else:
+            if hi is not None and any(lo <= o <= hi for o in opens):
+                msg = f"{where}: the open class {sorted(opens)} 歳以上 falls inside {label}"
+                raise ValueError(msg)
+            have = sum(
+                v
+                for (s, a), v in got.items()
+                if s == sex and a is not None and a >= lo and (hi is None or a <= hi)
+            )
+        diff = have - int(str(r["foreign_residents"]))
+        if diff:
+            diffs.append(f"{sex} {label}: {diff:+d}")
+    for sex in sorted({s for s, _ in got} - seen):
+        total = sum(v for (s, _), v in got.items() if s == sex)
+        diffs.append(f"{sex}: {total:+d} (no such 性別 in the age table)")
+    if diffs:
+        shown = ", ".join(diffs[:_MAX_DIFFS_SHOWN])
+        more = (
+            f" … and {len(diffs) - _MAX_DIFFS_SHOWN} more" if len(diffs) > _MAX_DIFFS_SHOWN else ""
+        )
+        msg = f"{where}: differs from 年齢 × 男女別の表 in {len(diffs)} cells ({shown}{more})"
+        raise ValueError(msg)
 
 
 def check_pref_total(pref: Sequence[Mapping[str, object]], national: Mapping[str, object]) -> None:

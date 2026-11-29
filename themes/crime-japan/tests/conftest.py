@@ -741,6 +741,10 @@ def zfx() -> SimpleNamespace:
         age_long_sheet=zairyu_age_long_sheet,
         age_books=zairyu_age_books,
         pref_books=zairyu_pref_books,
+        single_ages=zairyu_single_ages,
+        table_data=zairyu_table_data,
+        table_data_books=zairyu_table_data_books,
+        TABLE_DATA_SHEETS=ZAIRYU_TABLE_DATA_SHEETS,
     )
 
 
@@ -1012,6 +1016,131 @@ def zairyu_pref_table_data(year: int) -> dict[str, Rows]:
             data.append([*cell, f"{n + 1:02d}：{PREF_FULL[n]}", part])
         data.append([*cell, "48：未定・不詳", spread(ZAIRYU_PREF_UNKNOWN, 3)[k]])
     return {"PVT": pvt, f"令和{year - 2018}年12月末": data}
+
+
+# 在留資格（コード付きの表記）。R3b が使う 3 資格と、全角数字を含む名称、2019 年末からの資格。
+ZAIRYU_STATUSES = ("35：永住者", "37：永住者の配偶者等", "39：特別永住者", "31：留学")
+ZAIRYU_STATUSES += ("16：技術・人文知識・国際業務", "07：高度専門職１号イ")
+ZAIRYU_STATUS_NEW = "21：特定技能１号"  # 2019 年末から
+ZAIRYU_SEX_LABELS = {"male": "1:男", "female": "2:女", "other": "3:その他"}
+
+
+def zairyu_single_ages(year: int) -> list[tuple[str, int | None, int]]:
+    """(sex, age, 人数)。age = 80 は「80歳以上」、None は「不詳」。
+
+    性別 × 年齢で集計すると zairyu_age_books() の同じ年の表（2021 年末までは各歳、2022 年末からは
+    5 歳階級）と一致する。
+    """
+    out: list[tuple[str, int | None, int]] = []
+    if year <= 2021:
+        unknown = year <= 2017
+        counts = zairyu_age_counts(year, 81 + (1 if unknown else 0), other=False)
+        for sex, values in counts.items():
+            ages: list[int | None] = [*range(81), *([None] if unknown else [])]
+            out += [(sex, a, v) for a, v in zip(ages, values, strict=True)]
+        return out
+    for sex, values in zairyu_age_counts(year, 17, other=True).items():
+        for k, v in enumerate(values):
+            if k == 16:
+                out.append((sex, 80, v))
+            else:
+                out += [(sex, 5 * k + n, part) for n, part in enumerate(spread(v, 5))]
+    return out
+
+
+ZAIRYU_TABLE_DATA_SHEETS: dict[int, tuple[str, str]] = {  # 年 -> (ピボット, データ) のシート名
+    2016: ("PVT", "平成28年末"),
+    2017: ("PVT", "平成29年末"),
+    2018: ("PVT", "平成30年末"),
+    2019: ("ピボットテーブル", "ページ1_1"),
+    2020: ("ピボットテーブル", "基データ"),
+    2021: ("ピボットテーブル", "ページ1_1"),
+    2022: ("ピボットテーブル", "ページ1_1"),
+    2023: ("PVT", "page"),
+    2024: ("PVT", "令和6年12月末"),
+    2025: ("PVT", "令和7年12月末"),
+}
+ZAIRYU_OLDEST_2019 = (80, 81, 105)  # 2019 年末だけ「80歳以上」が無く、各歳が 100 歳を超えて続く
+
+
+def _table_data_age(year: int, age: int | None) -> tuple[object, str]:
+    """(年齢のセル, 5 歳階級のセル)。年齢の表記は年で違う。"""
+    if age is None:
+        return "不詳", ""
+    if year == 2019:
+        return str(age), ""
+    if age == 80:
+        return "80歳以上", "17_80歳以上"
+    if year == 2020:
+        return age, ""
+    lo = age - age % 5
+    band = f"{lo}～{lo + 4}歳".translate(_FULLWIDTH) if lo < 10 else f"{lo}～{lo + 4}歳"
+    return f"{age:02d}歳", f"{lo // 5 + 1:02d}_{band}"
+
+
+def zairyu_table_data(year: int) -> dict[str, Rows]:
+    """「在留外国人統計テーブルデータ」2016–2025 年末（1 行 = 国籍 × 在留資格 × 性別 × 年齢 ×
+    都道府県）。都道府県で集計すると zairyu_pref_counts(year) ＋ 未定・不詳、性別 × 年齢で集計
+    すると zairyu_single_ages(year) になる。値が 0 の行は無い。
+
+    実ファイルの様式の違い（10 件）: 列の順は 2016–2018 年末が 性別・年齢、2019–2023 年末が
+    年齢・性別、2024 年末からは 性別・年齢（５歳階級）・年齢。シート名は ZAIRYU_TABLE_DATA_SHEETS
+    （2020 年末だけデータのシートが先）。年齢は「00歳」〜「80歳以上」、2019 年末は "0"〜"118"
+    （文字列、上端の階級なし）、2020 年末は数値の 0〜79 と「80歳以上」。性別は「1:男」、2020 年末
+    だけ「01：男」。国籍・地域の表記も年で違う（読まない）。
+    """
+    pivot, sheet = ZAIRYU_TABLE_DATA_SHEETS[year]
+    if year <= 2018:
+        head = ["国籍・地域", "在留資格", "性別", "年齢", "都道府県", "在留外国人数"]
+    elif year <= 2023:
+        head = ["国籍・地域", "在留資格", "年齢", "性別", "都道府県", "在留外国人数"]
+    else:
+        head = list(ZAIRYU_TABLE_DATA_HEAD)
+    statuses = [*ZAIRYU_STATUSES, *([ZAIRYU_STATUS_NEW] if year >= 2019 else [])]
+    nationalities = ("02アジア　　001某国", "08無国籍") if 2019 <= year <= 2023 else None
+    counts = zairyu_pref_counts(year)
+    prefs = [(f"{n + 1:02d}：{name}", counts[n]) for n, name in enumerate(PREF_FULL)]
+    prefs.append(("48：未定・不詳", ZAIRYU_PREF_UNKNOWN))
+    cells: list[tuple[str, int | None, int]] = []
+    for sex, age, count in zairyu_single_ages(year):
+        if year == 2019 and age == 80:
+            parts = spread(count, len(ZAIRYU_OLDEST_2019))
+            cells += [(sex, a, part) for a, part in zip(ZAIRYU_OLDEST_2019, parts, strict=True)]
+        else:
+            cells.append((sex, age, count))
+    data: Rows = []
+    i, left = 0, prefs[0][1]
+    for sex, age, count in cells:
+        while count > 0:
+            if left == 0:
+                i += 1
+                left = prefs[i][1]
+            take = min(count, left)
+            count, left = count - take, left - take
+            k = len(data)
+            label, band = _table_data_age(year, age)
+            sex_label = ZAIRYU_SEX_LABELS[sex]
+            if year == 2020:
+                sex_label = "0" + sex_label.replace(":", "：")
+            row: dict[str, object] = {
+                "国籍・地域": (nationalities or ("01_011：韓国", "01_021：タイ"))[k % 2],
+                "在留資格": statuses[k % len(statuses)],
+                "性別": sex_label,
+                "年齢（５歳階級）": band,
+                "年齢": label,
+                "都道府県": prefs[i][0],
+                "在留外国人数": take,
+            }
+            data.append([row[h] for h in head])
+    pvt: Rows = [["国籍・地域", "(すべて)"], [], ["都道府県", "合計 / 在留外国人数"]]
+    pvt += [[label, 999] for label, _ in prefs]  # 古いキャッシュ
+    sheets = {pivot: pvt, sheet: [head, *reversed(data)]}
+    return dict(reversed(sheets.items())) if year == 2020 else sheets
+
+
+def zairyu_table_data_books() -> dict[int, dict[str, Rows]]:
+    """年 -> sheets。``zairyu.STATUS_FILES`` の 10 年分。"""
+    return {year: zairyu_table_data(year) for year in range(2016, 2026)}
 
 
 def zairyu_pref_books() -> dict[int, dict[str, Rows]]:

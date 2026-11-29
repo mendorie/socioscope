@@ -569,3 +569,267 @@ def test_prefecture_rows_match_the_year_end_total(
         zairyu.check_pref_total(rows[:-1], national)  # 未定・不詳を落とすと合わない
     with pytest.raises(ValueError, match="2019"):
         zairyu.check_pref_total(rows, zairyu.parse(2019, zfx.books()[2019]))
+
+
+# ---- 在留資格 × 性別 × 年齢（テーブルデータ、2016–2025 年末）-----------------------------------
+
+
+def test_status_age_files_reuse_the_table_data_fetched_for_the_prefectures() -> None:
+    base = "https://www.e-stat.go.jp/stat-search/file-download?statInfId="
+    assert zairyu.status_years() == tuple(range(2016, 2026))
+    assert zairyu.status_url(2016) == base + "000040281956&fileKind=0"
+    assert zairyu.status_url(2023) == base + "000040186956&fileKind=0"
+    assert zairyu.status_raw_name(2016) == "zairyu_table_data_2016_12.xlsx"
+    # 2024・2025 年末は都道府県別（PREF_FILES）と同じファイル。raw を 2 つ持たない
+    for year in (2024, 2025):
+        assert zairyu.status_url(year) == zairyu.pref_url(year)
+        assert zairyu.status_raw_name(year) == zairyu.pref_raw_name(year)
+
+
+def status_rows(zfx: SimpleNamespace, fx: SimpleNamespace, year: int) -> list[dict[str, object]]:
+    return zairyu.parse_status_age(year, fx.xlsx_bytes(zfx.table_data(year)))
+
+
+def by_sex_age(rows: list[dict[str, object]]) -> dict[tuple[object, object], int]:
+    out: dict[tuple[object, object], int] = {}
+    for r in rows:
+        key = (r["sex"], r["age"])
+        out[key] = out.get(key, 0) + int(str(r["foreign_residents"]))
+    return out
+
+
+@pytest.mark.parametrize("year", [2016, 2018, 2020, 2021, 2023, 2025])
+def test_every_table_data_layout_gives_status_by_sex_and_single_year_of_age(
+    zfx: SimpleNamespace, fx: SimpleNamespace, year: int
+) -> None:
+    rows = status_rows(zfx, fx, year)
+
+    assert tuple(rows[0]) == zairyu.STATUS_AGE_COLUMNS
+    assert {(r["iso3"], r["year"], r["as_of"], r["file"], r["source"]) for r in rows} == {
+        ("JPN", year, f"{year}-12-31", zairyu.STATUS_FILES[year].stat_inf_id, "estat_zairyu")
+    }
+    # 国籍・地域と都道府県は落ちて、性別 × 年齢の和は年齢別の表と同じ（80 = 80 歳以上）
+    expected = {(sex, age): n for sex, age, n in zfx.single_ages(year) if n}
+    assert by_sex_age(rows) == expected
+    assert {r["age"] for r in rows if r["age_open"]} == {80}
+    assert all(r["age_unknown"] == (r["age"] is None) for r in rows)
+    keys = [(r["status_code"], r["sex"], r["age"]) for r in rows]
+    assert len(set(keys)) == len(keys)  # 1 行 = 資格 × 性別 × 年齢
+
+
+def test_status_keeps_the_printed_name_and_the_code_apart(
+    zfx: SimpleNamespace, fx: SimpleNamespace
+) -> None:
+    old = {(r["status_code"], r["status"]) for r in status_rows(zfx, fx, 2018)}
+    new = {(r["status_code"], r["status"]) for r in status_rows(zfx, fx, 2019)}
+
+    assert old == {
+        ("35", "永住者"),
+        ("37", "永住者の配偶者等"),
+        ("39", "特別永住者"),
+        ("31", "留学"),
+        ("16", "技術・人文知識・国際業務"),
+        ("07", "高度専門職1号イ"),  # 全角数字は NFKC で半角に
+    }
+    assert new - old == {("21", "特定技能1号")}  # 新しい資格はそのまま 1 つの資格として持つ
+    assert set(zairyu.SETTLED_STATUSES) == {"永住者", "永住者の配偶者等", "特別永住者"}
+
+
+def test_unknown_age_and_sex_other_are_kept_as_rows(
+    zfx: SimpleNamespace, fx: SimpleNamespace
+) -> None:
+    unknown = [r for r in status_rows(zfx, fx, 2016) if r["age_unknown"]]
+    other = [r for r in status_rows(zfx, fx, 2023) if r["sex"] == "other"]
+
+    assert unknown and all(r["age"] is None and not r["age_open"] for r in unknown)
+    assert sum(int(str(r["foreign_residents"])) for r in other) == zfx.OTHER
+    assert {r["sex"] for r in status_rows(zfx, fx, 2020)} == {"male", "female"}  # 「01：男」
+
+
+def test_the_2019_table_has_single_years_past_100_and_no_open_class(
+    zfx: SimpleNamespace, fx: SimpleNamespace
+) -> None:
+    rows = status_rows(zfx, fx, 2019)
+
+    assert not any(r["age_open"] for r in rows)
+    assert max(int(str(r["age"])) for r in rows) == 105
+    oldest = sum(n for (_, age), n in by_sex_age(rows).items() if int(str(age)) >= 80)
+    assert oldest == sum(n for _, age, n in zfx.single_ages(2019) if age == 80)
+
+
+def test_status_age_parse_is_deterministic_and_sorted(
+    zfx: SimpleNamespace, fx: SimpleNamespace
+) -> None:
+    rows = status_rows(zfx, fx, 2025)
+    order = {"male": 0, "female": 1, "other": 2}
+
+    assert rows == status_rows(zfx, fx, 2025)
+    keys = [(str(r["status_code"]), order[str(r["sex"])], int(str(r["age"]))) for r in rows]
+    assert keys == sorted(keys)
+
+
+def test_one_read_of_the_table_data_gives_both_the_prefectures_and_the_statuses(
+    zfx: SimpleNamespace, pfx: SimpleNamespace, fx: SimpleNamespace
+) -> None:
+    payload = fx.xlsx_bytes(zfx.table_data(2025))
+
+    data = zairyu.read_table_data(2025, payload)
+
+    pref = zairyu.pref_rows_from_table_data(data)
+    assert pref == zairyu.parse_pref_table_data(2025, payload)
+    assert [r["foreign_residents"] for r in pref] == [*pfx.counts(2025), pfx.UNKNOWN]
+    assert zairyu.status_age_rows(data) == zairyu.parse_status_age(2025, payload)
+
+
+def data_sheet(zfx: SimpleNamespace, year: int) -> tuple[dict[str, list[list[object]]], str]:
+    return zfx.table_data(year), zfx.TABLE_DATA_SHEETS[year][1]
+
+
+def test_table_data_sheets_of_another_year_or_unknown_names_are_rejected(
+    zfx: SimpleNamespace, fx: SimpleNamespace
+) -> None:
+    renamed, name = data_sheet(zfx, 2021)
+    renamed["Sheet1"] = renamed.pop(name)
+    two, name = data_sheet(zfx, 2021)
+    two["page"] = two[name]
+
+    with pytest.raises(ValueError, match="2017"):
+        zairyu.parse_status_age(2017, fx.xlsx_bytes(zfx.table_data(2016)))  # 平成28年末
+    with pytest.raises(ValueError, match="sheets"):
+        zairyu.parse_status_age(2021, fx.xlsx_bytes(renamed))
+    with pytest.raises(ValueError, match="sheets"):
+        zairyu.parse_status_age(2021, fx.xlsx_bytes(two))
+    with pytest.raises(ValueError, match="xlsx"):
+        zairyu.parse_status_age(2021, b"PK not a workbook")
+    with pytest.raises(ValueError, match="2015"):
+        zairyu.parse_status_age(2015, fx.xlsx_bytes(zfx.table_data(2016)))  # 対象外の年
+
+
+def set_cell(
+    zfx: SimpleNamespace, fx: SimpleNamespace, year: int, column: str, old: object, new: object
+) -> bytes:
+    """The year's table data with every *old* in *column* replaced by *new*."""
+    sheets, name = data_sheet(zfx, year)
+    col = sheets[name][0].index(column)
+    hit = [r for r in sheets[name][1:] if r[col] == old]
+    assert hit, (column, old)
+    for r in hit:
+        r[col] = new
+    return fx.xlsx_bytes(sheets)
+
+
+@pytest.mark.parametrize(
+    ("year", "column", "old", "new", "match"),
+    [
+        (2025, "在留資格", "31：留学", "留学", "在留資格"),  # コードが無い
+        (2025, "在留資格", "31：留学", "35：留学", "在留資格"),  # 1 つのコードに 2 つの名称
+        (2025, "在留資格", "31：留学", "40：永住者", "在留資格"),  # 1 つの名称に 2 つのコード
+        (2025, "在留資格", "39：特別永住者", "39：特別永住", "特別永住者"),  # 3 資格が欠ける
+        (2023, "性別", "3:その他", "9:不明", "性別"),
+        (2020, "性別", "01：男", "02：男", "性別"),  # コードと名称が合わない
+        (2025, "年齢", "43歳", "４３才", "年齢"),
+        (2021, "年齢", "43歳", "81歳", "80歳以上"),  # 上端の階級より上の各歳
+        (2021, "年齢", "43歳", "79歳以上", "open"),  # 上端の階級が 2 つ
+        (2025, "年齢（５歳階級）", "09_40～44歳", "10_45～49歳", "45-49"),  # 階級と各歳が合わない
+        (2020, "年齢", 43, 43.5, "年齢"),
+        (2020, "年齢", 43, 200, "年齢"),
+    ],
+)
+def test_a_label_that_cannot_be_read_stops_the_status_table(
+    zfx: SimpleNamespace,
+    fx: SimpleNamespace,
+    year: int,
+    column: str,
+    old: object,
+    new: object,
+    match: str,
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        zairyu.parse_status_age(year, set_cell(zfx, fx, year, column, old, new))
+
+
+def test_a_bad_status_label_does_not_stop_the_prefecture_table(
+    zfx: SimpleNamespace, pfx: SimpleNamespace, fx: SimpleNamespace
+) -> None:
+    payload = set_cell(zfx, fx, 2025, "在留資格", "31：留学", "留学")
+
+    rows = zairyu.parse_pref_table_data(2025, payload)
+
+    assert [r["foreign_residents"] for r in rows] == [*pfx.counts(2025), pfx.UNKNOWN]
+
+
+def test_a_changed_table_data_header_or_a_bad_count_is_rejected(
+    zfx: SimpleNamespace, fx: SimpleNamespace
+) -> None:
+    header, name = data_sheet(zfx, 2019)
+    header[name][0][1] = "在留資格（在留目的）"
+    count, name = data_sheet(zfx, 2019)
+    count[name][5][5] = "-"
+    negative, name = data_sheet(zfx, 2019)
+    negative[name][5][5] = -1
+
+    with pytest.raises(ValueError, match="header"):
+        zairyu.parse_status_age(2019, fx.xlsx_bytes(header))
+    with pytest.raises(ValueError, match="non-integer"):
+        zairyu.parse_status_age(2019, fx.xlsx_bytes(count))
+    with pytest.raises(ValueError, match="non-integer"):
+        zairyu.parse_status_age(2019, fx.xlsx_bytes(negative))
+
+
+def test_status_rows_match_the_year_end_total(zfx: SimpleNamespace, fx: SimpleNamespace) -> None:
+    rows = status_rows(zfx, fx, 2020)
+
+    zairyu.check_status_age_total(rows, zairyu.parse(2020, zfx.books()[2020]))  # does not raise
+
+    with pytest.raises(ValueError, match="2020"):
+        zairyu.check_status_age_total(rows[:-1], zairyu.parse(2020, zfx.books()[2020]))
+    with pytest.raises(ValueError, match="2019"):
+        zairyu.check_status_age_total(rows, zairyu.parse(2019, zfx.books()[2019]))
+
+
+@pytest.mark.parametrize("year", [2016, 2019, 2020, 2022, 2025])
+def test_status_rows_agree_with_the_age_table_of_the_same_year(
+    zfx: SimpleNamespace, fx: SimpleNamespace, year: int
+) -> None:
+    # 2021 年末までは各歳（2016 年末は不詳も、2019 年末は 80 歳以上を足して）、2022 年末からは
+    # 5 歳階級に足して、性別 other も含めて完全一致
+    age = zairyu.parse_age(year, zfx.age_books()[year])
+
+    zairyu.check_status_age_against_age(status_rows(zfx, fx, year), age)  # does not raise
+
+
+def moved(rows: list[dict[str, object]], sex: str, age: int, by: int) -> list[dict[str, object]]:
+    out = [dict(r) for r in rows]
+    hit = next(r for r in out if r["sex"] == sex and r["age"] == age)
+    hit["foreign_residents"] = int(str(hit["foreign_residents"])) + by
+    return out
+
+
+def test_status_rows_that_differ_from_the_age_table_are_rejected_with_the_cells(
+    zfx: SimpleNamespace, fx: SimpleNamespace
+) -> None:
+    single = zairyu.parse_age(2020, zfx.age_books()[2020])
+    bands = zairyu.parse_age(2023, zfx.age_books()[2023])
+    rows_2020, rows_2023 = status_rows(zfx, fx, 2020), status_rows(zfx, fx, 2023)
+
+    # 14 歳から 15 歳へ 1 人: 各歳の年は両方の歳、5 歳階級の年は両方の階級が合わない
+    with pytest.raises(ValueError, match=r"female 14: -1.*female 15: \+1"):
+        zairyu.check_status_age_against_age(
+            moved(moved(rows_2020, "female", 14, -1), "female", 15, 1), single
+        )
+    with pytest.raises(ValueError, match=r"male 10-14: -1.*male 15-19: \+1"):
+        zairyu.check_status_age_against_age(
+            moved(moved(rows_2023, "male", 14, -1), "male", 15, 1), bands
+        )
+    # 同じ階級の中の移動は 5 歳階級の表では見えない（照合できるのは階級まで）
+    zairyu.check_status_age_against_age(
+        moved(moved(rows_2023, "male", 13, -1), "male", 14, 1), bands
+    )
+    with pytest.raises(ValueError, match="2020"):
+        zairyu.check_status_age_against_age(rows_2023, single)  # 別の年
+    with pytest.raises(ValueError, match="other"):
+        zairyu.check_status_age_against_age(rows_2023, [r for r in bands if r["sex"] != "other"])
+    with pytest.raises(ValueError, match="open class"):  # 上端の階級が 5 歳階級の途中にある
+        zairyu.check_status_age_against_age(
+            [{**r, "age_open": r["age"] == 12} for r in rows_2023], bands
+        )

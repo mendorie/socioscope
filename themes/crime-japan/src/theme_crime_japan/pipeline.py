@@ -503,6 +503,8 @@ ZAIRYU_TABLE = "staged/estat/zairyu_national"
 ZAIRYU_AGE_TABLE = "staged/estat/zairyu_age"
 # 都道府県別の在留外国人数、2012–2025 年末（H5 のパネル）。staged だけ（mart は読まない）。
 ZAIRYU_PREF_TABLE = "staged/estat/zairyu_pref"
+# 在留資格 × 性別 × 年齢（各歳）の全国計、2016–2025 年末（R3b）。staged だけ（mart は読まない）。
+ZAIRYU_STATUS_AGE_TABLE = "staged/estat/zairyu_status_age"
 
 
 def _fetch_zairyu(
@@ -514,7 +516,9 @@ def _fetch_zairyu(
     files = [(zairyu.url(y), zairyu.raw_name(y)) for y in zairyu.years()]
     files += [(zairyu.age_url(y), zairyu.age_raw_name(y)) for y in zairyu.age_years()]
     files += [(zairyu.pref_url(y), zairyu.pref_raw_name(y)) for y in zairyu.pref_years()]
-    for url, name in files:
+    # テーブルデータ（資格 × 年齢）。都道府県別と同じファイルの年は上の 1 件で足りる。
+    files += [(zairyu.status_url(y), zairyu.status_raw_name(y)) for y in zairyu.status_years()]
+    for url, name in dict.fromkeys(files):
         if ctx.raw.get(theme=THEME, source=zairyu.SOURCE, name=name) is not None:
             # A year-end table is published once: one download, not one per run.
             kept.append(name)
@@ -586,13 +590,65 @@ def _stage_zairyu(
     if age_rows:
         ctx.tables.write_table(ZAIRYU_AGE_TABLE, age_rows)
         written.append(ZAIRYU_AGE_TABLE)
-    return _stage_zairyu_pref(ctx, national, written, skipped)
+    # テーブルデータ（12〜21 MB）は都道府県別と資格 × 年齢の両方が使う。読むのは 1 回。
+    table_data: dict[int, zairyu.TableData] = {}
+    written, skipped = _stage_zairyu_pref(ctx, national, table_data, written, skipped)
+    return _stage_zairyu_status(ctx, national, age_rows, table_data, written, skipped)
+
+
+def _stage_zairyu_status(
+    ctx: Context,
+    national: dict[int, dict[str, object]],
+    age_rows: list[dict[str, object]],
+    table_data: dict[int, zairyu.TableData],
+    written: list[str],
+    skipped: list[str],
+) -> tuple[list[str], list[str]]:
+    """在留資格 × 性別 × 年齢: 年ごとに、和が第 1 表の総数と一致し、性別 × 年齢の集計が年齢 ×
+    男女別の表（*age_rows* = 書かれた zairyu_age の行）と一致した年だけ書く。"""
+    rows: list[dict[str, object]] = []
+    label = ZAIRYU_STATUS_AGE_TABLE.rsplit("/", 1)[-1]
+    for year in zairyu.status_years():
+        name = zairyu.status_raw_name(year)
+        try:
+            if year not in table_data:
+                payload = ctx.raw.get(theme=THEME, source=zairyu.SOURCE, name=name)
+                if payload is None:
+                    if f"{name}: raw missing (run fetch)" not in skipped:  # shared with pref
+                        skipped.append(f"{name}: raw missing (run fetch)")
+                    continue
+                table_data[year] = zairyu.read_table_data(year, payload)
+            new_rows = zairyu.status_age_rows(table_data.pop(year))
+        except ValueError as e:
+            skipped.append(f"{name}: {label}: layout not recognised ({e})")
+            continue
+        try:
+            age = [r for r in age_rows if r["year"] == year]
+            if year not in national or not age:
+                missing = "第 1 表 total" if year not in national else "年齢 × 男女別 table"
+                msg = f"no {missing} for {year} to compare with"
+                raise ValueError(msg)
+            zairyu.check_status_age_total(new_rows, national[year])
+            zairyu.check_status_age_against_age(new_rows, age)
+        except ValueError as e:
+            skipped.append(f"{name}: {label}: check failed, year not written ({e})")
+            continue
+        rows += new_rows
+    if rows:
+        ctx.tables.write_table(ZAIRYU_STATUS_AGE_TABLE, rows)
+        written.append(ZAIRYU_STATUS_AGE_TABLE)
+    return written, skipped
 
 
 def _stage_zairyu_pref(
-    ctx: Context, national: dict[int, dict[str, object]], written: list[str], skipped: list[str]
+    ctx: Context,
+    national: dict[int, dict[str, object]],
+    table_data: dict[int, zairyu.TableData],
+    written: list[str],
+    skipped: list[str],
 ) -> tuple[list[str], list[str]]:
-    """都道府県別: 年ごとに、都道府県 ＋ 未定・不詳の和が第 1 表の総数と一致した年だけ書く。"""
+    """都道府県別: 年ごとに、都道府県 ＋ 未定・不詳の和が第 1 表の総数と一致した年だけ書く。
+    読んだテーブルデータは *table_data* に残す（資格 × 年齢の集計が同じ読みを使う）。"""
     rows: list[dict[str, object]] = []
     for year in zairyu.pref_years():
         name = zairyu.pref_raw_name(year)
@@ -603,7 +659,8 @@ def _stage_zairyu_pref(
         try:
             if zairyu.PREF_FILES[year].layout == "table_data":
                 # 約 20 MB・47 万行: 全シートをメモリに載せず、データのシートを流し読みする。
-                new_rows = zairyu.parse_pref_table_data(year, payload)
+                table_data[year] = zairyu.read_table_data(year, payload)
+                new_rows = zairyu.pref_rows_from_table_data(table_data[year])
             else:
                 new_rows = zairyu.parse_pref(year, npa.workbook_sheets(payload, "xlsx"))
         except ValueError as e:
