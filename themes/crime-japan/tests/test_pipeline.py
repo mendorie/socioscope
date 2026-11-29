@@ -4,9 +4,10 @@ import pytest
 
 from socioscope_core.core.pipeline import Context, Stage
 from socioscope_core.testing.fakes import FakeFetcher, InMemoryRawStore, InMemoryTableStore
-from theme_crime_japan import jinsui, moj, npa, sotai, zairyu
+from theme_crime_japan import jinsui, moj, npa, sotai, survey, zairyu
 from theme_crime_japan.pipeline import (
     FOREIGN_TABLE,
+    HAKUSHO_CHIAN_TABLE,
     JINSUI_AGE_TABLE,
     JINSUI_PREF_TABLE,
     JINSUI_TABLE,
@@ -16,6 +17,8 @@ from theme_crime_japan.pipeline import (
     OFFENSES_TABLE,
     PANEL_COLUMNS,
     PANEL_TABLE,
+    PERCEPTION_TABLE,
+    REASONS_TABLE,
     SOTAI_TABLE,
     THEME,
     ZAIRYU_AGE_TABLE,
@@ -23,6 +26,7 @@ from theme_crime_japan.pipeline import (
     ZAIRYU_TABLE,
     build_panel,
 )
+from theme_crime_japan.pipeline import stage as stage_fn
 from theme_crime_japan.wiring import PIPELINE
 
 
@@ -71,7 +75,7 @@ def npa_ctx(fx: SimpleNamespace, **extra: bytes) -> Context:
 def others() -> list[str]:
     """Raw names of every file the fake fetcher does not serve (all but 警察庁 R07 表 3・129)."""
     names = [npa.raw_name(e, k) for e in npa.EDITIONS if e != "R07" for k in npa.keys(e)]
-    names += [npa.raw_name("R07", "age"), sotai.RAW_NAME]
+    names += [npa.raw_name("R07", "age"), sotai.RAW_NAME, survey.RAW_NAME]
     names += [moj.raw_name(k) for k in moj.tables()]
     names += [jinsui.raw_name(k) for k in jinsui_keys()]
     names += [zairyu.age_raw_name(y) for y in zairyu.age_years()]
@@ -137,10 +141,11 @@ def test_stage_writes_offenses_and_foreign_tables(fx: SimpleNamespace) -> None:
 
     result = PIPELINE.run(Stage.STAGE, ctx)
 
-    assert result.written == (OFFENSES_TABLE, FOREIGN_TABLE)
+    # 理由の手入力表（H6b）は raw に依らないので、ソースを絞らない stage では常に書かれる
+    assert result.written == (OFFENSES_TABLE, FOREIGN_TABLE, REASONS_TABLE)
     assert OFFENSES_TABLE == "staged/npa/hanzai_tokei_offenses"
     assert FOREIGN_TABLE == "staged/npa/hanzai_tokei_foreign"
-    assert sorted(s.split(":")[0] for s in result.skipped) == others()
+    assert sorted(s.split(":")[0] for s in result.skipped) == sorted([*others(), PERCEPTION_TABLE])
     offenses = ctx.tables.read_table(OFFENSES_TABLE)
     assert len(offenses) == 14 * 49
     assert tuple(offenses[0]) == (
@@ -182,20 +187,24 @@ def test_stage_skips_a_workbook_whose_layout_is_not_recognised(fx: SimpleNamespa
 
     result = PIPELINE.run(Stage.STAGE, ctx)
 
-    assert result.written == (OFFENSES_TABLE,)
+    assert result.written == (OFFENSES_TABLE, REASONS_TABLE)
     assert any(s.startswith("R07_129.xlsx: layout not recognised") for s in result.skipped)
     assert FOREIGN_TABLE not in ctx.tables.list_tables()
 
 
-def test_stage_without_raw_writes_nothing() -> None:
+def test_stage_without_raw_writes_nothing_derived_from_raw() -> None:
     ctx = make_ctx()
 
     result = PIPELINE.run(Stage.STAGE, ctx)
 
-    assert result.written == ()
-    assert len(result.skipped) == len(others()) + 2
-    assert all("raw missing" in s for s in result.skipped)
-    assert ctx.tables.list_tables() == []
+    # raw に依らない理由の手入力表（H6b）だけが書かれる。認識の手入力表は照合できないので書かれない
+    assert result.written == (REASONS_TABLE,)
+    assert len(result.skipped) == len(others()) + 3
+    unchecked = f"{PERCEPTION_TABLE}: cannot be checked, not written"
+    assert [s for s in result.skipped if "raw missing" not in s] == [
+        f"{unchecked} (H30_hakusho_ufz00340.xlsx missing: run fetch)"
+    ]
+    assert ctx.tables.list_tables() == [REASONS_TABLE]
 
 
 def test_mart_builds_the_panel_from_staged(fx: SimpleNamespace) -> None:
@@ -1227,3 +1236,187 @@ def test_mart_does_not_read_the_status_table(fx: SimpleNamespace, sfx: SimpleNam
     assert result.written == (PANEL_TABLE,)
     assert ctx.tables.read_table(PANEL_TABLE) == before
     assert not [r for r in before if r["source"] == sotai.SOURCE]
+
+
+# ---- 治安の認識（H6）: 警察白書 図表特-34（npa_hakusho_h30）と手入力表（survey_chian_manual）----
+
+SURVEY_SOURCES = frozenset({survey.SOURCE, survey.MANUAL_SOURCE})
+
+
+def survey_ctx(vfx: SimpleNamespace, payload: bytes | None = None) -> Context:
+    return Context(
+        fetcher=FakeFetcher({survey.URL: vfx.xlsx() if payload is None else payload}),
+        raw=InMemoryRawStore(),
+        tables=InMemoryTableStore(),
+        sources=SURVEY_SOURCES,
+    )
+
+
+def manual(vfx: SimpleNamespace, rows: list[dict[str, str]] | None = None) -> survey.ManualTables:
+    return survey.ManualTables(perception=vfx.perception_csv(rows), reasons=vfx.reasons_csv())
+
+
+def test_fetch_stores_the_white_paper_table_once_with_licence(vfx: SimpleNamespace) -> None:
+    ctx = survey_ctx(vfx)
+
+    result = PIPELINE.run(Stage.FETCH, ctx)
+    again = PIPELINE.run(Stage.FETCH, ctx)
+
+    assert result.written == ("crime-japan/npa_hakusho_h30/H30_hakusho_ufz00340.xlsx",)
+    assert result.skipped == () and again.written == ()
+    assert ctx.fetcher.requested == [  # type: ignore[attr-defined]
+        "https://www.npa.go.jp/hakusyo/h30/honbun/excel/ufz00340.xlsx"
+    ]
+    (record,) = ctx.raw.records()
+    assert (record.url, record.license) == (survey.URL, "PDL1.0（出典：警察庁ウェブサイト）")
+    assert any("H30_hakusho_ufz00340.xlsx" in n and "already in raw" in n for n in again.notes)
+
+
+def test_fetch_does_not_store_a_police_white_paper_payload_that_is_not_xlsx(
+    vfx: SimpleNamespace,
+) -> None:
+    ctx = survey_ctx(vfx, b"<html>Access Denied</html>")
+
+    result = PIPELINE.run(Stage.FETCH, ctx)
+
+    assert result.written == () and ctx.raw.records() == []
+    assert result.skipped == ("H30_hakusho_ufz00340.xlsx: non-xlsx payload",)
+
+
+def test_stage_writes_the_three_survey_tables_when_the_entered_values_match_the_white_paper(
+    vfx: SimpleNamespace,
+) -> None:
+    ctx = survey_ctx(vfx)
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = stage_fn(ctx, manual(vfx))
+
+    assert (HAKUSHO_CHIAN_TABLE, PERCEPTION_TABLE, REASONS_TABLE) == (
+        "staged/npa/hakusho_h30_chian",
+        "staged/survey/chian_perception",
+        "staged/survey/chian_reasons",
+    )
+    assert result.written == (HAKUSHO_CHIAN_TABLE, PERCEPTION_TABLE, REASONS_TABLE)
+    assert result.skipped == ()
+    hakusho = ctx.tables.read_table(HAKUSHO_CHIAN_TABLE)
+    assert len(hakusho) == 24 and tuple(hakusho[0]) == survey.HAKUSHO_COLUMNS
+    perception = ctx.tables.read_table(PERCEPTION_TABLE)
+    assert len(perception) == 6 and tuple(perception[0]) == survey.PERCEPTION_COLUMNS
+    assert {r["source"] for r in perception} == {"survey_chian_manual"}
+    assert len(ctx.tables.read_table(REASONS_TABLE)) == 2
+
+
+def test_stage_does_not_write_perception_when_an_entered_value_differs_from_the_white_paper(
+    vfx: SimpleNamespace,
+) -> None:
+    values = {k: list(v) for k, v in vfx.VALUES.items()}
+    values["よくなったと思う（％）"][0] = 3.5  # 2.5 → 3.5、和を保つため
+    values["わからない（％）"][0] = 0.5  # 1.5 → 0.5
+    ctx = survey_ctx(vfx, vfx.xlsx(values))
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = stage_fn(ctx, manual(vfx))
+
+    # 照合の対象でない 2 表は書く。手入力の認識の表は書かない
+    assert result.written == (HAKUSHO_CHIAN_TABLE, REASONS_TABLE)
+    assert PERCEPTION_TABLE not in ctx.tables.list_tables()
+    (reason,) = result.skipped
+    assert reason.startswith(f"{PERCEPTION_TABLE}: check failed, not written")
+    assert "2004 better: 2.5 != 3.5" in reason and "2004 dont_know: 1.5 != 0.5" in reason
+
+
+def test_stage_does_not_write_perception_without_the_white_paper_raw(vfx: SimpleNamespace) -> None:
+    ctx = survey_ctx(vfx)  # fetch not run
+
+    result = stage_fn(ctx, manual(vfx))
+
+    assert result.written == (REASONS_TABLE,)
+    assert result.skipped == (
+        "H30_hakusho_ufz00340.xlsx: raw missing (run fetch)",
+        f"{PERCEPTION_TABLE}: cannot be checked, not written "
+        "(H30_hakusho_ufz00340.xlsx missing: run fetch)",
+    )
+
+
+def test_stage_does_not_write_perception_when_the_white_paper_layout_is_not_recognised(
+    vfx: SimpleNamespace,
+) -> None:
+    fewer = {k: v for k, v in vfx.VALUES.items() if not k.startswith("わからない")}
+    ctx = survey_ctx(vfx, vfx.xlsx(fewer))
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = stage_fn(ctx, manual(vfx))
+
+    assert result.written == (REASONS_TABLE,)
+    assert result.skipped[0].startswith("H30_hakusho_ufz00340.xlsx: layout not recognised")
+    assert result.skipped[1].startswith(f"{PERCEPTION_TABLE}: cannot be checked, not written")
+
+
+def test_stage_writes_neither_manual_table_that_fails_validation(vfx: SimpleNamespace) -> None:
+    rows = vfx.perception_rows()
+    rows[5]["worse_total"] = ""
+    ctx = survey_ctx(vfx)
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = stage_fn(ctx, manual(vfx, rows))
+
+    assert result.written == (HAKUSHO_CHIAN_TABLE, REASONS_TABLE)
+    assert result.skipped == (
+        f"{PERCEPTION_TABLE}: manual table invalid, not written "
+        "(npa_internet 2021: worse_total is empty)",
+    )
+
+
+def test_stage_checks_the_manual_table_against_the_raw_even_when_only_it_is_selected(
+    vfx: SimpleNamespace,
+) -> None:
+    ctx = survey_ctx(vfx)
+    PIPELINE.run(Stage.FETCH, ctx)
+    only = Context(
+        fetcher=ctx.fetcher,
+        raw=ctx.raw,
+        tables=ctx.tables,
+        sources=frozenset({survey.MANUAL_SOURCE}),
+    )
+
+    result = stage_fn(only, manual(vfx))
+
+    assert result.written == (PERCEPTION_TABLE, REASONS_TABLE) and result.skipped == ()
+
+
+def test_stage_reports_manual_tables_that_were_not_handed_in(vfx: SimpleNamespace) -> None:
+    ctx = survey_ctx(vfx)
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = stage_fn(ctx)
+
+    assert result.written == (HAKUSHO_CHIAN_TABLE,)
+    assert result.skipped == (
+        f"{survey.MANUAL_SOURCE}: manual tables not supplied (wiring passes them)",
+    )
+
+
+def test_wired_stage_reads_the_packaged_tables_and_holds_perception_back_without_the_raw() -> None:
+    # 結線（wiring）がパッケージ内の実 CSV を渡す。警察白書の raw が無いので認識の表は書かれない
+    ctx = Context(
+        fetcher=FakeFetcher({}),
+        raw=InMemoryRawStore(),
+        tables=InMemoryTableStore(),
+        sources=SURVEY_SOURCES,
+    )
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == (REASONS_TABLE,)
+    assert len(ctx.tables.read_table(REASONS_TABLE)) == 3
+    assert any(s.startswith(f"{PERCEPTION_TABLE}: cannot be checked") for s in result.skipped)
+
+
+def test_mart_does_not_read_the_survey_tables(vfx: SimpleNamespace) -> None:
+    ctx = survey_ctx(vfx)
+    PIPELINE.run(Stage.FETCH, ctx)
+    stage_fn(ctx, manual(vfx))
+
+    result = PIPELINE.run(Stage.MART, ctx)
+
+    assert result.written == () and PANEL_TABLE not in ctx.tables.list_tables()

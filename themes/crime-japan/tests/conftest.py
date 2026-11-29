@@ -1045,3 +1045,196 @@ def pfx() -> SimpleNamespace:
         table_data=zairyu_pref_table_data,
         zairyu_books=zairyu_pref_books,
     )
+
+
+# ---- 治安の認識: 警察白書 平成 30 年版 図表特-34 と手入力表（実物の様式、値は合成）-----------
+
+HAKUSHO_SHEET = "特-34"
+HAKUSHO_YEARS = (2004, 2006, 2012, 2017)
+_HAKUSHO_HEAD: list[object] = [None, "区分　　　年次", "平成16年", "18年", "24年", "29年"]
+_HAKUSHO_Q_OTHER = "○　あなたは、現在の日本が、治安がよく、安全で安心して暮らせる国だと思いますか。"
+_HAKUSHO_Q = (
+    "○　あなたは、ここ10年間で日本の治安はよくなったと思いますか。それとも悪くなったと思いますか。"
+)
+# 選択肢 → 4 年の値（「-」= 選択肢なし）。各年の和は 100。
+HAKUSHO_VALUES: dict[str, list[object]] = {
+    "よくなったと思う（％）": [2.5, 3, 4.5, 9.5],
+    "どちらかといえばよくなったと思う（％）": [6.5, 9.5, 12.5, 25.5],
+    "どちらかと言えば悪くなったと思う（％）": [40.5, 45.5, 50.5, 47.5],
+    "悪くなったと思う（％）": [44.5, 36.5, 29.5, 13.5],
+    "どちらともいえない（％）（注）": [4.5, 5, "-", "-"],
+    "わからない（％）": [1.5, 0.5, 3, 4],
+}
+_HAKUSHO_KEYS = ("better", "somewhat_better", "somewhat_worse", "worse", "neither", "dont_know")
+
+
+def hakusho_sheets(values: dict[str, list[object]] | None = None) -> dict[str, Rows]:
+    """図表特-34: 別の設問のブロック（同じ見出し・似た選択肢）が先にあり、対象の設問が後に来る。"""
+    values = HAKUSHO_VALUES if values is None else values
+    blank: list[object] = [None] * 6
+    rows: Rows = [
+        ["図表特－34　治安に関する国民の意識の推移（平成16～29年）", *[None] * 5],
+        blank,
+        [_HAKUSHO_Q_OTHER, *[None] * 5],
+        blank,
+        list(_HAKUSHO_HEAD),
+        [None, "そう思う（％）", 11.5, 12.5, 14.5, 28.5],
+        [None, "どちらともいえない（％）（注２）", 2.5, 1, "-", "-"],
+        [None, "わからない（％）", 86, 86.5, 85.5, 71.5],
+        blank,
+        [None, "注２：24年の調査及び29年の調査では、選択肢にない。", *[None] * 4],
+        blank,
+        [_HAKUSHO_Q, *[None] * 5],
+        blank,
+        list(_HAKUSHO_HEAD),
+        *([None, label, *cells] for label, cells in values.items()),
+        blank,
+        [None, "注：24年の調査及び29年の調査では、選択肢にない。", *[None] * 4],
+    ]
+    return {HAKUSHO_SHEET: rows}
+
+
+PERCEPTION_HEADER = [
+    "series",
+    "survey_year",
+    "survey_period",
+    "mode",
+    "population",
+    "n",
+    "better_total",
+    "better",
+    "somewhat_better",
+    "worse_total",
+    "somewhat_worse",
+    "worse",
+    "neither",
+    "dont_know",
+    "no_answer",
+    "source_title",
+    "source_url",
+    "verified",
+    "note",
+]
+
+
+def _pct(v: object) -> str:
+    return "" if v in ("-", None) else f"{float(str(v)):.1f}"
+
+
+def perception_rows() -> list[dict[str, str]]:
+    """手入力表: cao_interview の 4 年（選択肢別は `HAKUSHO_VALUES` と同じ）＋ cao_mail ＋
+    npa_internet（小計だけ）。"""
+    by_key = dict(zip(_HAKUSHO_KEYS, HAKUSHO_VALUES.values(), strict=True))
+    rows: list[dict[str, str]] = []
+    for i, year in enumerate(HAKUSHO_YEARS):
+        cell = {k: _pct(v[i]) for k, v in by_key.items()}
+        better = float(cell["better"]) + float(cell["somewhat_better"])
+        worse = float(cell["somewhat_worse"]) + float(cell["worse"])
+        rows.append(
+            {
+                "series": "cao_interview",
+                "survey_year": str(year),
+                "survey_period": f"{year}-07",
+                "mode": "調査員による個別面接聴取",
+                "population": "全国20歳以上の者",
+                "n": "2000",
+                "better_total": f"{better:.1f}",
+                "worse_total": f"{worse:.1f}",
+                **cell,
+                "no_answer": "",
+                "source_title": f"内閣府世論調査「治安に関する世論調査（{year}）」",
+                "source_url": f"https://survey.example.test/{year}/2-1.html",
+                "verified": "合成",
+                "note": "",
+            }
+        )
+    empty = dict.fromkeys(PERCEPTION_HEADER, "")
+    rows.append(
+        empty
+        | {
+            "series": "cao_mail",
+            "survey_year": "2021",
+            "n": "1790",
+            "better_total": "44.0",
+            "better": "8.5",
+            "somewhat_better": "35.4",  # 小計と 0.1 ずれる（丸め前の値から計算された公表値）
+            "worse_total": "54.5",
+            "somewhat_worse": "44.5",
+            "worse": "10.0",
+            "no_answer": "1.5",
+            "source_url": "https://survey.example.test/2021/table.csv",
+        }
+    )
+    rows.append(
+        empty
+        | {
+            "series": "npa_internet",
+            "survey_year": "2021",
+            "n": "5000",
+            "better_total": "20.5",
+            "worse_total": "64.5",
+            "source_url": "https://npa.example.test/r3.pdf",
+            "note": "参考値",
+        }
+    )
+    return rows
+
+
+REASONS_HEADER = [
+    "survey_year",
+    "base_n",
+    "reason_label",
+    "share_pct",
+    "rank_note",
+    "source_title",
+    "source_url",
+    "verified",
+]
+
+
+def reasons_rows() -> list[dict[str, str]]:
+    return [
+        {
+            "survey_year": str(year),
+            "base_n": str(1800 - i),
+            "reason_label": label,
+            "share_pct": f"{50.5 - 10 * i:.1f}",
+            "rank_note": "複数回答",
+            "source_title": f"内閣府世論調査（{year}）",
+            "source_url": f"https://survey.example.test/{year}/2-1.html",
+            "verified": "合成",
+        }
+        for i, (year, label) in enumerate(
+            [(2004, "外国人の不法滞在者が増えたから"), (2006, "来日外国人による犯罪が増えたから")]
+        )
+    ]
+
+
+def table_csv(header: list[str], rows: list[dict[str, str]]) -> str:
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(header)
+    writer.writerows([[r.get(c, "") for c in header] for r in rows])
+    return buf.getvalue()
+
+
+@pytest.fixture
+def vfx() -> SimpleNamespace:
+    """Builders for 警察白書 図表特-34 and the hand-entered survey tables."""
+    return SimpleNamespace(
+        YEARS=HAKUSHO_YEARS,
+        VALUES=HAKUSHO_VALUES,
+        sheets=hakusho_sheets,
+        xlsx=lambda values=None: xlsx_bytes(hakusho_sheets(values)),
+        PERCEPTION_HEADER=PERCEPTION_HEADER,
+        REASONS_HEADER=REASONS_HEADER,
+        perception_rows=perception_rows,
+        reasons_rows=reasons_rows,
+        perception_csv=lambda rows=None: table_csv(
+            PERCEPTION_HEADER, perception_rows() if rows is None else rows
+        ),
+        reasons_csv=lambda rows=None: table_csv(
+            REASONS_HEADER, reasons_rows() if rows is None else rows
+        ),
+        table_csv=table_csv,
+    )

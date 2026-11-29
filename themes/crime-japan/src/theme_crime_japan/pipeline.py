@@ -8,7 +8,7 @@ run. Sources are adopted one by one after `/new-source` checks licence and table
 
 from socioscope_core.core.pipeline import Context, Stage, StageResult
 from socioscope_core.ports.fetcher import FetchError
-from theme_crime_japan import jinsui, moj, npa, sotai, zairyu
+from theme_crime_japan import jinsui, moj, npa, sotai, survey, zairyu
 
 THEME = "crime-japan"
 PANEL_TABLE = "marts/crime_japan_panel"
@@ -52,12 +52,15 @@ def fetch(ctx: Context) -> StageResult:
     written, skipped, notes = _fetch_moj(ctx, written, skipped, notes)
     written, skipped, notes = _fetch_jinsui(ctx, written, skipped, notes)
     written, skipped, notes = _fetch_zairyu(ctx, written, skipped, notes)
+    written, skipped, notes = _fetch_survey(ctx, written, skipped, notes)
     return StageResult(
         stage=Stage.FETCH, written=tuple(written), skipped=tuple(skipped), notes=tuple(notes)
     )
 
 
-def stage(ctx: Context) -> StageResult:
+def stage(ctx: Context, manual: survey.ManualTables | None = None) -> StageResult:
+    """*manual* = the hand-entered survey tables (text of the packaged CSVs). The wiring reads
+    the files and passes them in, so this module keeps all I/O behind the ports."""
     written: list[str] = []
     skipped: list[str] = []
     written, skipped = _stage_npa(ctx, written, skipped)
@@ -65,6 +68,7 @@ def stage(ctx: Context) -> StageResult:
     written, skipped = _stage_moj(ctx, written, skipped)
     written, skipped = _stage_jinsui(ctx, written, skipped)
     written, skipped = _stage_zairyu(ctx, written, skipped)
+    written, skipped = _stage_survey(ctx, manual, written, skipped)
     return StageResult(stage=Stage.STAGE, written=tuple(written), skipped=tuple(skipped))
 
 
@@ -634,3 +638,97 @@ def _mart_zairyu(
         skipped.append(f"{zairyu.SOURCE}: check failed, no rows added ({e})")
         return rows, skipped, notes
     return rows + new_rows, skipped, notes + new_notes
+
+
+# ---- npa_hakusho_h30 / survey_chian_manual: 治安の認識（H6）-------------------------------------
+
+# staged だけ（調査の系列・選択肢の次元は panel に無いので mart は読まない）。
+HAKUSHO_CHIAN_TABLE = "staged/npa/hakusho_h30_chian"
+PERCEPTION_TABLE = "staged/survey/chian_perception"
+REASONS_TABLE = "staged/survey/chian_reasons"
+
+
+def _fetch_survey(
+    ctx: Context, written: list[str], skipped: list[str], notes: list[str]
+) -> tuple[list[str], list[str], list[str]]:
+    """警察白書 平成 30 年版 図表特-34 だけを取りに行く（手入力表は fetch しない）。"""
+    if not ctx.wants(survey.SOURCE):
+        return written, skipped, notes
+    name = survey.RAW_NAME
+    if ctx.raw.get(theme=THEME, source=survey.SOURCE, name=name) is not None:
+        # One figure of a published white paper: one download, not one per run.
+        notes.append(f"hakusho_h30: {name} already in raw, not fetched again")
+        return written, skipped, notes
+    try:
+        payload = ctx.fetcher.fetch(survey.URL)
+    except FetchError as e:
+        skipped.append(f"{name}: {e}")
+        return written, skipped, notes
+    if not payload.startswith(_XLSX_MAGIC):
+        skipped.append(f"{name}: non-xlsx payload")
+        return written, skipped, notes
+    rec = ctx.raw.put(
+        theme=THEME,
+        source=survey.SOURCE,
+        name=name,
+        url=survey.URL,
+        license=survey.LICENSE,
+        payload=payload,
+    )
+    written.append(rec.relative_path)
+    return written, skipped, notes
+
+
+def _stage_survey(
+    ctx: Context, manual: survey.ManualTables | None, written: list[str], skipped: list[str]
+) -> tuple[list[str], list[str]]:
+    """警察白書の表と、手入力の 2 表。認識の表（手入力）は、内閣府の面接調査 4 回の選択肢別の値が
+    警察白書の raw と完全一致したときだけ書く（照合なしの手入力値を staged に入れない）。"""
+    wants_table, wants_manual = ctx.wants(survey.SOURCE), ctx.wants(survey.MANUAL_SOURCE)
+    if not (wants_table or wants_manual):
+        return written, skipped
+    name = survey.RAW_NAME
+    hakusho: list[dict[str, object]] | None = None
+    unchecked = ""
+    payload = ctx.raw.get(theme=THEME, source=survey.SOURCE, name=name)
+    if payload is None:
+        skipped.append(f"{name}: raw missing (run fetch)")
+        unchecked = f"{name} missing: run fetch"
+    else:
+        try:
+            hakusho = survey.parse_hakusho(npa.workbook_sheets(payload, "xlsx"))
+        except ValueError as e:
+            skipped.append(f"{name}: layout not recognised ({e})")
+            unchecked = f"{name} not readable"
+    if hakusho is not None and wants_table:
+        ctx.tables.write_table(HAKUSHO_CHIAN_TABLE, hakusho)
+        written.append(HAKUSHO_CHIAN_TABLE)
+    if not wants_manual:
+        return written, skipped
+    if manual is None:
+        skipped.append(f"{survey.MANUAL_SOURCE}: manual tables not supplied (wiring passes them)")
+        return written, skipped
+    try:
+        perception = survey.parse_perception(manual.perception)
+        if hakusho is None:
+            skipped.append(f"{PERCEPTION_TABLE}: cannot be checked, not written ({unchecked})")
+        else:
+            try:
+                survey.check_against_hakusho(perception, hakusho)
+            except ValueError as e:
+                skipped.append(f"{PERCEPTION_TABLE}: check failed, not written ({e})")
+            else:
+                ctx.tables.write_table(PERCEPTION_TABLE, perception)
+                written.append(PERCEPTION_TABLE)
+    except ValueError as e:
+        skipped.append(f"{PERCEPTION_TABLE}: manual table invalid, not written ({e})")
+    # 理由の表（H6b）は機械可読な照合先が無い: 検証（列・一意・範囲・出典 URL）だけで書く。
+    # 転記の確認は CSV の verified 列（ブラウザで一次ページを確認した記録）に依る。
+    try:
+        reasons = survey.parse_reasons(manual.reasons)
+    except ValueError as e:
+        skipped.append(f"{REASONS_TABLE}: manual table invalid, not written ({e})")
+        return written, skipped
+    ctx.tables.write_table(REASONS_TABLE, reasons)
+    written.append(REASONS_TABLE)
+    return written, skipped

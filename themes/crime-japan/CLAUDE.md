@@ -1,13 +1,14 @@
 # themes/crime-japan
 設計（問い・事前登録仮説 H1〜H6・用語と区分・判定基準）: `design/themes/crime-japan.md`。規約: root `CLAUDE.md`、`.claude/rules/themes.md`。
-データソースの調査記録: `design/data-sources.md`（候補表の crime-japan 行。採用時に「採用ソースの記録」へ節を足す）。採用済み（2026-11-29）: 警察庁 犯罪統計書（表 3、年次別 外国人、表 45 年齢・性別）、法務省 犯罪白書 資料 1-1・1-2、e-Stat 人口推計（全国の総人口・日本人人口、年齢各歳 × 男女別の総人口 2016–2025 年、都道府県別の総人口 2012–2025 年）、e-Stat 在留外国人統計（各年末の全国総数、年齢 × 男女別 2016–2025 年末、都道府県別 2012–2025 年末）、警察庁 組織犯罪の情勢 図表 3-10（来日外国人の在留資格別検挙人員 2016–2025 年）。
+データソースの調査記録: `design/data-sources.md`（候補表の crime-japan 行。採用時に「採用ソースの記録」へ節を足す）。採用済み（2026-11-29）: 警察庁 犯罪統計書（表 3、年次別 外国人、表 45 年齢・性別）、法務省 犯罪白書 資料 1-1・1-2、e-Stat 人口推計（全国の総人口・日本人人口、年齢各歳 × 男女別の総人口 2016–2025 年、都道府県別の総人口 2012–2025 年）、e-Stat 在留外国人統計（各年末の全国総数、年齢 × 男女別 2016–2025 年末、都道府県別 2012–2025 年末）、警察庁 組織犯罪の情勢 図表 3-10（来日外国人の在留資格別検挙人員 2016–2025 年）、治安に関する世論調査・アンケートの手入力表（内閣府 2004〜2021 年の 5 回、警察庁 2021〜2025 年）と、その照合用の警察白書 平成 30 年版 図表特-34。
 
 ## 構成
 ```
 src/theme_crime_japan/
   pipeline.py   fetch / stage / mart（Port 経由。I/O はここだけ）。ソースごとに `# ---- <source>` ブロックを足す。
                 `build_panel`: long 形式 mart（iso3, year, unit, category, group, metric, value, source）のソート・キー重複検査
-  wiring.py     PIPELINE（entry point）。stage 関数の登録のみ
+  wiring.py     PIPELINE（entry point）。stage 関数の登録と、パッケージ内の手入力 CSV の読み込み（`manual_tables`、
+                `importlib.resources`）。読んだテキストを `pipeline.stage(ctx, manual)` に渡す（pipeline・survey はファイルを読まない）
   npa.py        警察庁 犯罪統計書（表 3 罪種別・都道府県別、年次別 外国人）の純粋変換。`EDITIONS`（年版 → URL・拡張子・
                 表番号。実ファイルで確認した平成 17 年版と平成 23〜令和 7 年版）、`PREFECTURES` / `prefecture_unit`（都道府県名の表記ゆれ → `pref:NN`。他の統計表でも使う）、`JUYO_CODES`、`KNOWN_DEFECTS`（元ファイルの誤記）、`parse_offenses` / `parse_foreign`（検算つき）、`build_panel_rows`。
                 表 45（年齢階級 × 性別の検挙人員、令和 7 年版のみ）は `parse_age` / `check_age_against_offenses`（表 3 の検挙人員と照合）
@@ -32,14 +33,31 @@ src/theme_crime_japan/
                 年齢不詳・性別その他は数えずに人数を返す。切れ目・重なり・階級またぎで止まる）、`base_rates` / `expected` /
                 `sir` / `crude_ratio`、判定 `judge_a` / `judge_b` / `level_label`、基準率の偏りの算術 `expected_japanese` /
                 `proportional_allocation` / `extreme_allocations`（期待値の最大・最小を与える配分）
-  <source>.py   （予定）警察白書 図表 / estat.py 犯罪統計 CSV /
-                survey.py 治安に関する世論調査・アンケート
+  panel.py      パネル回帰（H5）の純粋関数。numpy のみ（外部の統計パッケージ・scipy は使わない）。`fe_ols`（年ダミー＋
+                単位の within 変換で二方向 FE、任意で単位別線形トレンド。完全な多重共線で ValueError）、`Fit`（係数、
+                CR1 = CR0 × G/(G−1) × (N−1)/(N−K)、K = within 変換後の列数、`ci` は自由度 G−1 の t）、`cluster_vcov`、
+                `cr1_factor`、`ols_hc1`（長期差分の単回帰、HC1）、`ols_robust`（定数項つき重回帰、HC1）、`within` / `twoway_residual` / `sd_decomposition`（xtsum の between・
+                within）、`t_cdf` / `t_ppf`（不完全ベータ関数＋二分法）、判定 `judge_h5`
+  survey.py     治安の認識（H6）の純粋関数。手入力表の検証 `parse_perception` / `parse_reasons`（CSV のテキスト → 行。
+                fail-closed: 列・一意・0〜100・`worse_total` 必須・選択肢の和と公表の小計が ±0.1・https。小計は公表値のまま）、
+                警察白書 平成 30 年版 図表特-34 の `parse_hakusho`（設問文でブロックを特定、「-」は NULL）、
+                `check_against_hakusho`（内閣府の面接調査 4 回の選択肢別 6 列が完全一致）、`ManualTables`。
+                source 名は `npa_hakusho_h30`（警察白書の raw）と `survey_chian_manual`（手入力表）
+  survey_chian.csv          手入力表: 「ここ 10 年で治安は…」の割合（内閣府 面接 2004・2006・2012・2017、郵送 2021、
+                警察庁 インターネット 2021〜2025）。行ごとに source_url・verified・note。**値を直すときは一次ページを
+                開いて確認し、verified を更新する。空欄を補わない**
+  survey_chian_reasons.csv  手入力表（H6b）: 内閣府 2004・2006・2012 年の「悪くなった原因」のうち外国人に関する選択肢。機械照合なし
+  <source>.py   （予定）警察白書 図表 / estat.py 犯罪統計 CSV
   analysis/     report 用スクリプト（決定的、1 report 1 ファイル）: a20261129_r1_trend.py（H1・H2 の判定、
                 頑健性、1946–2025 の長期推移、図 3 枚。純粋関数は tests/test_analysis_r1.py）、
                 a20261129_r2_foreign.py（H3 の判定、併記 1・2、探索的な件数版・特別法犯、図 3 枚。R1 の比・図の関数を import。純粋関数は tests/test_analysis_r2.py）
                 a20261129_r3_standardized.py（H4 の判定: 未調整の比と間接標準化、主仕様・上限値、2016–2025 の各年、14 歳の感度、
                 基準率の偏りの幅、探索的な分解・時点の感度、図 2 枚。mart と staged 4 表を読み、照合で止まる。
                 計算は standardize.py、テストは tests/test_standardize.py）
+                a20261129_r4_prefecture.py（H5 の判定: 都道府県 × 年 2012–2025 の二方向 FE、事前リストの頑健性 4 つと
+                長期差分、記述（分布・between / within）、探索的なプール／片方の FE・leave-one-out・都道府県別トレンド・
+                結果を見た後の点検（対数・期間）、図 4 枚。mart と staged/estat/jinsui_pref・zairyu_pref を結合し、
+                欠け・NULL・全国との不一致で止まる。回帰は panel.py（tests/test_panel.py）、結合は tests/test_analysis_r4.py）
 queries/        DuckDB 用 SQL（? バインド）
 reports/        <yyyy-mm-dd>-<slug>.md ＋ figures/
 tests/          conftest.py（実ファイルの様式を縮約したシートをテスト内で組み立てる。値は合成）＋ Fake による状態テスト
@@ -60,6 +78,9 @@ tests/          conftest.py（実ファイルの様式を縮約したシート�
 | `staged/estat/jinsui_pref` | year×unit | iso3, year, unit（`pref:NN`）, population_thousand（総人口・男女計、千人、各年 10 月 1 日）, file, source。2012–2025 年、658 行（14 年 × 47）。千人単位の丸めで、都道府県の和は `jinsui_national` の総人口と最大 4 千人ずれる（表の全国の行そのものは一致）。重複年（2020 年）は 2 ファイルの一致を確かめて後のファイルを採る。3 ファイルが揃わなければ書かない。mart には載せない |
 | `staged/estat/zairyu_pref` | year×unit | iso3, year, as_of, unit（`pref:NN` / `unknown` = 住居地が未定・不詳）, foreign_residents, file, source。2012–2025 年末、672 行（14 年 × 48）。年ごとの和（unknown を含む）は `zairyu_national` と一致（合わない年は書かない）。unknown は 2020 年末だけ 21,622 人と多い（他の年は 1,100〜7,900 人）。mart には載せない |
 | `staged/npa/sotai_status` | year×status×law_category×stay | iso3, year, status（`total` = 総検挙人員 / 技能実習 / 短期滞在 / 留学 / 定住者 / 技術・人文知識・国際業務 / 日本人の配偶者等 / 特定技能 / 家族滞在 / 特定活動）, law_category（penal_code / special_law / all = 合計行）, stay（total = 小計・合計 / regular = 正規滞在 / illegal = 不法滞在（総ブロックのみ）/ overstay = 不法残留）, arrested_persons（「－」は NULL: 特定技能の 2016–2019 年）, edition, table_no, source（`npa_sotai`）。2016–2025 年、520 行。**対象は来日外国人だけ**（その他の外国人は入らない）。定住者など 5 資格は regular と合計だけ。総ブロックの小計は `hanzai_tokei_foreign` の foreign_rainichi と全年一致（合わなければ stage が書かない。npa の stage が先に要る）。mart には載せない |
+| `staged/npa/hakusho_h30_chian` | year×option | iso3, year（2004 / 2006 / 2012 / 2017）, option（表の文言から「（％）」「（注）」を除いたもの: よくなったと思う / どちらかといえばよくなったと思う / どちらかと言えば悪くなったと思う / 悪くなったと思う / どちらともいえない / わからない）, share_pct（「-」= 選択肢なしは NULL: 2012・2017 年の「どちらともいえない」）, source（`npa_hakusho_h30`）。24 行。手入力表の照合用で、分析は `chian_perception` を使う。mart には載せない |
+| `staged/survey/chian_perception` | series×survey_year | iso3, year（= survey_year）, series（`cao_interview` / `cao_mail` / `npa_internet`）, survey_year（調査開始月の暦年）, survey_period, mode, population, n（有効回収数）, better_total, better, somewhat_better, worse_total, somewhat_worse, worse, neither, dont_know, no_answer（%。空欄は NULL）, source_title, source_url, verified, note, source（`survey_chian_manual`）。10 行。**手入力表**（`survey_chian.csv`）の行そのまま。**2021 年は cao_mail と npa_internet の 2 行があるので、year だけでは一意でない**。`cao_interview` の選択肢別 6 列が警察白書 図表特-34 と完全一致したときだけ書く（raw が無い・不一致なら書かない）。小計（`*_total`）は公表値で、選択肢の和と 0.1 ずれる行がある。`npa_internet` は小計だけ。mart には載せない |
+| `staged/survey/chian_reasons` | survey_year×reason_label | iso3, year（= survey_year）, survey_year, base_n（「悪くなった」と答えた人数）, reason_label（選択肢の文言のまま）, share_pct（複数回答）, rank_note, source_title, source_url, verified, source（`survey_chian_manual`）。3 行（2004・2006・2012 年）。**手入力表**（`survey_chian_reasons.csv`）。**機械照合の対象外**（検証だけで書く）。選択肢の文言が回で違うので系列として接続しない。mart には載せない |
 | `staged/npa/hanzai_tokei_foreign` | year×law_category×group×edition | iso3, year, law_category（penal_code / special_law）, group（total / foreign_rainichi / foreign_other）, cleared_cases, arrested_persons, edition, table_no, source |
 
 ## テーマ固有の規約
@@ -77,3 +98,5 @@ tests/          conftest.py（実ファイルの様式を縮約したシート�
 - 犯罪白書の系列（1995 年以前）は定義の違う年を `source` で分けてある。1955 年以前は 14 歳未満の触法行為を含み、1965 年以前の刑法犯は業務上（重）過失致死傷を含まず、公然わいせつが不同意わいせつに入る。report で 1996 年以降の警察庁系列と並べるときは、どの `source` を使ったかと断絶の年を図と本文に書く。断絶をまたぐ増減率は出さない。
 - 白書サイト（hakusyo1.moj.go.jp）はクラウドの回線から 403 になる。`fetch` はローカルで実行する（UA の偽装はしない）。
 - 人口当たりの指標の分母は `estat_jinsui` の総人口（group = total）。1971 年以前の人口は沖縄県を含まない。犯罪白書の `staged/moj/hakusho_totals.population_thousand` は同じ系列の再収録なので分母に使わない。
+- 治安の認識（H6）の系列は調査が違えばつながない: 内閣府は 2012 年から「どちらともいえない」が無く、2017 年から 18 歳以上、2021 年は調査方法が違う（`cao_mail`）。警察庁（`npa_internet`）は 2021 年開始で 2021 年は参考値、インターネット調査・15 歳以上で、内閣府の水準と直接比べない。report では series を分けて示し、調査方法と母集団を書く。
+- 内閣府の世論調査サイト（survey.gov-online.go.jp）は既定の UA に 403。UA の例外は設けない（手入力表で扱う。詳細は `design/data-sources.md`）。
