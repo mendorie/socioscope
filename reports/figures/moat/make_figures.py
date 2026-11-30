@@ -193,7 +193,63 @@ def fig7_public_data():
     plt.close(fig)
 
 
+def fig8_monster_vs_winners():
+    fig, axes = plt.subplots(1, 2, figsize=(8, 3.8))
+    ax = axes[0]
+    names = ["Monster\n（2007 年）", "Indeed\n（2026 年\n3 月期）", "LinkedIn\n（2025 年\n6 月期）"]
+    vals = [13.5, 96.7, 178]
+    ax.bar(names, vals, color=[GRAY, ACCENT, ACCENT])
+    for i, v in enumerate(vals):
+        ax.text(i, v + 4, f"{v} 億ドル", ha="center", color=DARK)
+    ax.set_title("売上（億ドル）")
+    ax.set_ylim(0, 205)
+    ax.grid(axis="x", visible=False)
+    ax = axes[1]
+    names = ["時価総額\n（2000 年）", "Randstad への\n売却額\n（2016 年）", "求人サイト事業\nの売却額\n（2025 年）"]
+    vals = [80, 4.29, 0.284]
+    labels = ["80 億ドル超", "4.29 億ドル", "2,840 万ドル"]
+    ax.bar(names, vals, color=GRAY)
+    ax.set_yscale("log")
+    for i, (v, lab) in enumerate(zip(vals, labels)):
+        ax.text(i, v * 1.25, lab, ha="center", color=DARK)
+    ax.set_title("Monster の価値（億ドル、対数軸）")
+    ax.set_ylim(0.1, 300)
+    ax.grid(axis="x", visible=False)
+    fig.suptitle("首位だった Monster の売上を、Indeed と LinkedIn は 7 倍と 13 倍に伸ばした", fontsize=11)
+    footer(fig, "出典: 各社開示・報道（socioscope research_notes/MOAT 成功失敗事例分析/hr_global.md）を加工。時点は図中のとおりで揃っていない")
+    fig.tight_layout(rect=(0, 0.05, 1, 0.93))
+    fig.savefig(OUT / "fig8_monster_vs_winners.png", dpi=180)
+    plt.close(fig)
+
+
+def fig9_livesense():
+    years = ["2012", "2013", "2014", "2015"]
+    sales = [22.6, 42.6, 42.8, 50.7]
+    profit = [11.3, 15.8, 6.3, 0.07]
+    fig, axes = plt.subplots(1, 2, figsize=(8, 3.8))
+    ax = axes[0]
+    ax.bar(years, sales, color=GRAY)
+    for i, v in enumerate(sales):
+        ax.text(i, v + 1.2, f"{v}", ha="center", color=DARK)
+    ax.set_title("売上（億円）")
+    ax.set_ylim(0, 60)
+    ax.grid(axis="x", visible=False)
+    ax = axes[1]
+    ax.bar(years, profit, color=[GRAY, GRAY, ACCENT, ACCENT])
+    for i, (v, lab) in enumerate(zip(profit, ["約 11.3", "約 15.8", "6.3", "0.07\n（700 万円）"])):
+        ax.text(i, v + 0.4, lab, ha="center", color=DARK)
+    ax.set_title("営業利益（億円）")
+    ax.set_ylim(0, 19)
+    ax.set_yticks([0, 5, 10, 15])
+    ax.grid(axis="x", visible=False)
+    fig.suptitle("リブセンスは売上が伸びたまま、営業利益が 2 年で 15.8 億円から 700 万円に減った", fontsize=11)
+    footer(fig, "出典: リブセンスの開示（socioscope research_notes/MOAT 成功失敗事例分析/japan_cases.md）を加工。各年 12 月期")
+    fig.tight_layout(rect=(0, 0.05, 1, 0.93))
+    fig.savefig(OUT / "fig9_livesense.png", dpi=180)
+    plt.close(fig)
+
+
 if __name__ == "__main__":
-    for f in (fig1_success_moat, fig2_failure_cause, fig3_capital_gap, fig4_exit_vs_peak, fig5_hr_split, fig6_timee_hallo, fig7_public_data):
+    for f in (fig1_success_moat, fig2_failure_cause, fig3_capital_gap, fig4_exit_vs_peak, fig5_hr_split, fig6_timee_hallo, fig7_public_data, fig8_monster_vs_winners, fig9_livesense):
         f()
         print("wrote", f.__name__)

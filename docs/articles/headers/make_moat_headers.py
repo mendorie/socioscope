@@ -76,13 +76,13 @@ def part2():
 
 def part3():
     fig, bg = canvas()
-    title_block(bg, "人材業界の堀は「供給側」なのか", "求人メディアはネットワーク効果 4/4、HR SaaS は業務記録 5/5")
+    title_block(bg, "人材業界のMOAT(堀)は「供給側」なのか", "求人メディアはネットワーク効果 4/4、人事向けクラウドサービスは業務記録 5/5")
     ax = fig.add_axes([0.37, 0.14, 0.55, 0.44])
     # barh は下から描くので、上に表示したいものを後ろに置く
-    cats = ["HR SaaS・採用管理\n（Workday・Rippling・Gusto・Deel・Greenhouse）", "求人メディア・スキマバイト\n（Indeed・LinkedIn・ビズリーチ・タイミー）"]
+    cats = ["人事向けクラウド・採用管理\n（Workday・Rippling・Gusto・Deel・Greenhouse）", "求人メディア・スキマバイト\n（Indeed・LinkedIn・ビズリーチ・タイミー）"]
     ax.barh(cats, [5, 4], color=[BLUE, ORANGE], height=0.55)
     ax.text(2, 1, "4 / 4 がネットワーク効果", ha="center", va="center", color="white", fontsize=15, fontweight="bold")
-    ax.text(2.5, 0, "5 / 5 が業務記録・ワークフロー", ha="center", va="center", color="white", fontsize=15, fontweight="bold")
+    ax.text(2.5, 0, "5 / 5 が業務記録・業務の手順", ha="center", va="center", color="white", fontsize=15, fontweight="bold")
     ax.set_xlim(0, 5.3)
     ax.set_xticks([])
     ax.tick_params(axis="y", labelsize=12, colors=INK, length=0)
