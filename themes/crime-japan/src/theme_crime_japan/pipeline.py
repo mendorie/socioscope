@@ -95,14 +95,26 @@ def mart(ctx: Context) -> StageResult:
     )
 
 
-# ---- npa_hanzai_tokei: 警察庁 犯罪統計書（表 3、年次別 外国人、表 45 年齢・性別）--------------
+# ---- npa_hanzai_tokei: 警察庁 犯罪統計書（表 3、年次別 外国人、表 45 年齢・性別、表 5・6 手口別）
 
 OFFENSES_TABLE = "staged/npa/hanzai_tokei_offenses"
 FOREIGN_TABLE = "staged/npa/hanzai_tokei_foreign"
 # 表 45（年齢階級 × 性別の検挙人員）。年齢の次元は panel に無いので staged だけ（mart は読まない）。
 NPA_AGE_TABLE = "staged/npa/hanzai_tokei_age"
+# 表 5・6（窃盗／詐欺 手口別、全国の行）。手口の次元は panel に無いので staged だけ。年版ごとの行を
+# そのまま持つ（重複年を選ばない）。
+THEFT_MODUS_TABLE = "staged/npa/hanzai_tokei_theft_modus"
+FRAUD_MODUS_TABLE = "staged/npa/hanzai_tokei_fraud_modus"
 _NPA_TABLES = {"offenses": OFFENSES_TABLE, "foreign": FOREIGN_TABLE}
-_NPA_PARSERS = {"offenses": npa.parse_offenses, "foreign": npa.parse_foreign, "age": npa.parse_age}
+_NPA_MODUS_TABLES = {"theft_modus": THEFT_MODUS_TABLE, "fraud_modus": FRAUD_MODUS_TABLE}
+_NPA_KEYS = ("offenses", "foreign", "age", *_NPA_MODUS_TABLES)
+
+
+def _parse_npa(key: str, sheets: npa.Sheets, edition: str) -> list[dict[str, object]]:
+    if key in _NPA_MODUS_TABLES:
+        return npa.parse_modus(sheets, edition, key)
+    parsers = {"offenses": npa.parse_offenses, "foreign": npa.parse_foreign, "age": npa.parse_age}
+    return parsers[key](sheets, edition)
 
 
 def _fetch_npa(
@@ -144,7 +156,7 @@ def _fetch_npa(
 def _stage_npa(ctx: Context, written: list[str], skipped: list[str]) -> tuple[list[str], list[str]]:
     if not ctx.wants(npa.SOURCE):
         return written, skipped
-    staged: dict[str, list[dict[str, object]]] = {key: [] for key in _NPA_PARSERS}
+    staged: dict[str, list[dict[str, object]]] = {key: [] for key in _NPA_KEYS}
     for edition in sorted(npa.EDITIONS, key=lambda e: npa.EDITIONS[e].year, reverse=True):
         for key in npa.keys(edition):
             name = npa.raw_name(edition, key)
@@ -154,7 +166,7 @@ def _stage_npa(ctx: Context, written: list[str], skipped: list[str]) -> tuple[li
                 continue
             try:
                 sheets = npa.workbook_sheets(payload, npa.EDITIONS[edition].ext)
-                staged[key] += _NPA_PARSERS[key](sheets, edition)
+                staged[key] += _parse_npa(key, sheets, edition)
             except ValueError as e:
                 skipped.append(f"{name}: layout not recognised ({e})")
     for key in _NPA_TABLES:
@@ -170,6 +182,17 @@ def _stage_npa(ctx: Context, written: list[str], skipped: list[str]) -> tuple[li
         else:
             ctx.tables.write_table(NPA_AGE_TABLE, staged["age"])
             written.append(NPA_AGE_TABLE)
+    for key, table in _NPA_MODUS_TABLES.items():
+        if not staged[key]:
+            continue
+        # 手口の和が同じ年版の表 3（C 窃盗犯／D-a 詐欺）と全年で合わなければ書かない。
+        try:
+            npa.check_modus_against_offenses(staged[key], staged["offenses"], key)
+        except ValueError as e:
+            skipped.append(f"{table}: check failed, not written ({e})")
+        else:
+            ctx.tables.write_table(table, staged[key])
+            written.append(table)
     return written, skipped
 
 

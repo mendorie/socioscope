@@ -570,7 +570,7 @@ def age_pick(rows: list[dict[str, object]], crime: str, year: int, age: str, sex
 
 def test_age_table_is_taken_from_the_reiwa_7_edition_only() -> None:
     assert {e for e in npa.EDITIONS if "age" in npa.keys(e)} == {"R07"}
-    assert npa.keys("R07") == ("offenses", "foreign", "age")
+    assert npa.keys("R07")[:3] == ("offenses", "foreign", "age")
     assert npa.url("R07", "age") == "https://www.npa.go.jp/toukei/soubunkan/R07/excel/R07_045.xlsx"
     assert npa.raw_name("R07", "age") == "R07_045.xlsx"
     with pytest.raises(ValueError, match="H30"):
@@ -760,3 +760,225 @@ def test_prefecture_labels_are_normalised_to_the_unit_code(label: str, unit: str
 def test_a_label_that_is_not_a_prefecture_is_rejected(label: object) -> None:
     with pytest.raises(ValueError, match="prefecture"):
         npa.prefecture_unit(label)
+
+
+# ---- 表 5・6 年次別 都道府県別 窃盗／詐欺 手口別 認知・検挙件数及び検挙人員 -------------------
+
+
+def test_modus_tables_have_their_own_keys_urls_and_raw_names() -> None:
+    assert npa.keys("R07") == ("offenses", "foreign", "age", "theft_modus", "fraud_modus")
+    root = "https://www.npa.go.jp/toukei/soubunkan/R07/excel/"
+    assert npa.url("R07", "theft_modus") == f"{root}R07_005.xlsx"
+    assert npa.url("R07", "fraud_modus") == f"{root}R07_006.xlsx"
+    assert npa.raw_name("R07", "theft_modus") == "R07_005.xlsx"
+    assert npa.raw_name("R07", "fraud_modus") == "R07_006.xlsx"
+    assert npa.keys("R03") == ("offenses",)
+    with pytest.raises(ValueError, match="R03"):
+        npa.table_no("R03", "theft_modus")
+
+
+def modus_pick(rows: list[dict[str, object]], code: str, year: int) -> dict[str, object]:
+    hit = [r for r in rows if (r["modus_code"], r["year"]) == (code, year)]
+    assert len(hit) == 1, hit
+    return hit[0]
+
+
+def test_theft_modus_gives_one_national_row_per_year_and_sheet(fx: SimpleNamespace) -> None:
+    rows = npa.parse_modus(fx.modus_sheets("theft_modus"), "R07", "theft_modus")
+
+    assert len(rows) == 8 * 2  # 8 シート × 2 年。都道府県の行は読まない
+    assert all(tuple(r) == npa.MODUS_COLUMNS for r in rows)
+    assert npa.MODUS_COLUMNS == (
+        "iso3",
+        "year",
+        "modus_code",
+        "modus_label",
+        "level",
+        "recognized_cases",
+        "cleared_cases",
+        "arrested_persons",
+        "edition",
+        "table_no",
+        "source",
+    )
+    recognized, cleared, persons = fx.metrics(60, 2025)[:3]
+    assert modus_pick(rows, "C-a-(1)", 2025) == {
+        "iso3": "JPN",
+        "year": 2025,
+        "modus_code": "C-a-(1)",
+        "modus_label": "C-a-(1) 空き巣",
+        "level": "detail",
+        "recognized_cases": recognized,
+        "cleared_cases": cleared,
+        "arrested_persons": persons,
+        "edition": "R07",
+        "table_no": 5,
+        "source": "npa_hanzai_tokei",
+    }
+    assert {r["year"] for r in rows} == {2024, 2025}
+
+
+def test_theft_modus_marks_subtotals_and_their_breakdown(fx: SimpleNamespace) -> None:
+    rows = npa.parse_modus(fx.modus_sheets("theft_modus"), "R07", "theft_modus")
+
+    levels = {str(r["modus_code"]): r["level"] for r in rows}
+    assert {c for c, level in levels.items() if level == "subtotal"} == {"C-a", "C-b", "C-c"}
+    assert {c for c, level in levels.items() if level == "detail"} == {
+        *("C-a-(1)", "C-a-(2)", "C-b-(1)", "C-c-(1)", "C-c-(2)")
+    }
+    assert modus_pick(rows, "C-a", 2024)["modus_label"] == "C-a 侵入盗"
+    assert modus_pick(rows, "C-a", 2024)["recognized_cases"] == fx.metrics(100, 2024)[0]
+
+
+def test_fraud_modus_has_only_a_breakdown(fx: SimpleNamespace) -> None:
+    # 表 6 に小計・総数のシートは無い（総数は表 3 の D-a 詐欺）
+    rows = npa.parse_modus(fx.modus_sheets("fraud_modus"), "R07", "fraud_modus")
+
+    assert len(rows) == 2 * 2
+    assert {r["level"] for r in rows} == {"detail"} and {r["table_no"] for r in rows} == {6}
+    assert modus_pick(rows, "D-a-(2)", 2025)["modus_label"] == "D-a-(2) 詐欺その他"
+    assert modus_pick(rows, "D-a-(2)", 2025)["arrested_persons"] == fx.metrics(30, 2025)[2]
+
+
+@pytest.mark.parametrize("key", ["theft_modus", "fraud_modus"])
+def test_modus_h30_layout_floats_fuken_title_and_empty_sheet(fx: SimpleNamespace, key: str) -> None:
+    sheets = fx.modus_sheets(key, (2016, 2017, 2018), h30=True)
+
+    rows = npa.parse_modus(sheets, "H30", key)
+
+    assert {r["year"] for r in rows} == {2016, 2017, 2018}
+    assert {r["edition"] for r in rows} == {"H30"}
+    assert all(type(r["recognized_cases"]) is int for r in rows)
+    name, (_, base) = next(iter(fx.MODUS[key].items()))
+    assert modus_pick(rows, name, 2018)["cleared_cases"] == fx.metrics(base, 2018)[1]
+
+
+def test_modus_rejects_the_other_tables_workbook(fx: SimpleNamespace) -> None:
+    with pytest.raises(ValueError, match="unexpected sheet"):
+        npa.parse_modus(fx.modus_sheets("fraud_modus"), "R07", "theft_modus")
+    sheets = fx.modus_sheets("fraud_modus")
+    sheets["D-a-(1)"][0][1] = "５　年次別　都道府県別  窃盗　手口別　認知・検挙件数及び検挙人員"
+    with pytest.raises(ValueError, match="title"):
+        npa.parse_modus(sheets, "R07", "fraud_modus")
+
+
+def test_modus_rejects_a_changed_header(fx: SimpleNamespace) -> None:
+    sheets = fx.modus_sheets("theft_modus")
+    sheets["C-b"][4][2] = "発生件数"
+    with pytest.raises(ValueError, match="header"):
+        npa.parse_modus(sheets, "R07", "theft_modus")
+
+
+def test_modus_rejects_a_label_that_does_not_belong_to_the_sheet(fx: SimpleNamespace) -> None:
+    sheets = fx.modus_sheets("theft_modus")
+    sheets["C-b"][3][2] = "C-c 非侵入盗"
+    with pytest.raises(ValueError, match="C-b"):
+        npa.parse_modus(sheets, "R07", "theft_modus")
+
+
+def test_modus_rejects_years_that_do_not_end_at_the_edition_year(fx: SimpleNamespace) -> None:
+    with pytest.raises(ValueError, match="years"):
+        npa.parse_modus(fx.modus_sheets("fraud_modus", (2023, 2024)), "R07", "fraud_modus")
+
+
+def test_modus_rejects_an_unknown_row_under_the_years(fx: SimpleNamespace) -> None:
+    sheets = fx.modus_sheets("fraud_modus")
+    sheets["D-a-(1)"][-2][1] = "合　計"
+    with pytest.raises(ValueError, match="row label"):
+        npa.parse_modus(sheets, "R07", "fraud_modus")
+
+
+def test_modus_rejects_a_non_integer_count(fx: SimpleNamespace) -> None:
+    sheets = fx.modus_sheets("fraud_modus")
+    sheets["D-a-(1)"][7][2] = 12.5
+    with pytest.raises(ValueError, match="non-integer"):
+        npa.parse_modus(sheets, "R07", "fraud_modus")
+
+
+def test_modus_does_not_read_a_missing_figure_as_zero(fx: SimpleNamespace) -> None:
+    # 欠損記号は NULL。0 と読めば検算が通ってしまうセルで、検算できない旨で止まる
+    sheets = fx.modus_sheets("theft_modus")
+    for name in ("C-b", "C-b-(1)"):
+        sheets[name][8][5] = "…"
+    with pytest.raises(ValueError, match="no figure"):
+        npa.parse_modus(sheets, "R07", "theft_modus")
+
+
+def test_modus_checks_each_subtotal_is_the_sum_of_its_breakdown(fx: SimpleNamespace) -> None:
+    sheets = fx.modus_sheets("theft_modus")
+    sheets["C-c-(2)"][9][2] += 1
+    with pytest.raises(ValueError, match=r"C-c.*2025"):
+        npa.parse_modus(sheets, "R07", "theft_modus")
+
+
+def test_modus_requires_the_whole_hierarchy(fx: SimpleNamespace) -> None:
+    for missing in ("C-b", "C-b-(1)", "C-a-(1)"):  # 小計なし／内訳なし／内訳の番号が 1 から続かない
+        sheets = fx.modus_sheets("theft_modus")
+        del sheets[missing]
+        with pytest.raises(ValueError, match="hierarchy"):
+            npa.parse_modus(sheets, "R07", "theft_modus")
+
+
+def modus_and_offenses(
+    fx: SimpleNamespace, key: str
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    modus = npa.parse_modus(fx.modus_sheets(key), "R07", key)
+    return modus, npa.parse_offenses(fx.offense_sheets_with_fraud(), "R07")
+
+
+@pytest.mark.parametrize("key", ["theft_modus", "fraud_modus"])
+def test_modus_totals_match_table_3(fx: SimpleNamespace, key: str) -> None:
+    modus, offenses = modus_and_offenses(fx, key)
+
+    npa.check_modus_against_offenses(modus, offenses, key)  # 窃盗 = C 窃盗犯、詐欺 = D-a 詐欺
+
+
+@pytest.mark.parametrize(
+    ("key", "code", "col"),
+    [
+        ("theft_modus", "C", "recognized_cases"),
+        ("theft_modus", "C", "arrested_persons"),
+        ("fraud_modus", "D-a", "cleared_cases"),
+    ],
+)
+def test_modus_totals_that_differ_from_table_3_are_rejected(
+    fx: SimpleNamespace, key: str, code: str, col: str
+) -> None:
+    modus, offenses = modus_and_offenses(fx, key)
+    for r in offenses:
+        if (r["crime_code"], r["unit"], r["year"]) == (code, "national", 2024):
+            r[col] = int(str(r[col])) + 1
+    with pytest.raises(ValueError, match=rf"2024.*{col}"):
+        npa.check_modus_against_offenses(modus, offenses, key)
+
+
+def test_modus_totals_are_compared_within_the_same_edition(fx: SimpleNamespace) -> None:
+    modus, offenses = modus_and_offenses(fx, "theft_modus")
+    other = npa.parse_offenses(fx.offense_sheets((2017, 2018), h30=True, scale=2), "H30")
+
+    npa.check_modus_against_offenses(modus, other + offenses, "theft_modus")
+    with pytest.raises(ValueError, match="R07"):
+        npa.check_modus_against_offenses(modus, other, "theft_modus")
+
+
+def test_modus_totals_need_the_expected_offence_in_table_3(fx: SimpleNamespace) -> None:
+    modus, offenses = modus_and_offenses(fx, "fraud_modus")
+    without = [r for r in offenses if r["crime_code"] != "D-a"]
+    with pytest.raises(ValueError, match="D-a"):
+        npa.check_modus_against_offenses(modus, without, "fraud_modus")
+    for r in offenses:
+        if r["crime_code"] == "D-a":
+            r["crime_label"] = "D-a 横領"
+    with pytest.raises(ValueError, match="詐欺"):
+        npa.check_modus_against_offenses(modus, offenses, "fraud_modus")
+    with pytest.raises(ValueError, match="no rows"):
+        npa.check_modus_against_offenses([], offenses, "fraud_modus")
+
+
+def test_modus_tables_are_taken_from_h30_and_r07() -> None:
+    # 表番号は両年版の目次で確認（H30: 5 = 窃盗 手口別、6 = 詐欺 手口別）
+    for key, no in (("theft_modus", 5), ("fraud_modus", 6)):
+        assert {e for e in npa.EDITIONS if key in npa.keys(e)} == {"H30", "R07"}
+        assert npa.table_no("H30", key) == no
+    assert npa.url("H30", "theft_modus").endswith("/soubunkan/h30/excel/H30_005.xls")
+    assert npa.raw_name("H30", "fraud_modus") == "H30_006.xls"

@@ -8,6 +8,7 @@ from theme_crime_japan import eijusha, jinsui, moj, npa, nyukan, sotai, survey, 
 from theme_crime_japan.pipeline import (
     EIJUSHA_TABLE,
     FOREIGN_TABLE,
+    FRAUD_MODUS_TABLE,
     HAKUSHO_CHIAN_TABLE,
     JINSUI_AGE_TABLE,
     JINSUI_PREF_TABLE,
@@ -22,6 +23,7 @@ from theme_crime_japan.pipeline import (
     PERCEPTION_TABLE,
     REASONS_TABLE,
     SOTAI_TABLE,
+    THEFT_MODUS_TABLE,
     THEME,
     ZAIRYU_AGE_TABLE,
     ZAIRYU_PREF_TABLE,
@@ -78,7 +80,8 @@ def npa_ctx(fx: SimpleNamespace, **extra: bytes) -> Context:
 def others() -> list[str]:
     """Raw names of every file the fake fetcher does not serve (all but 警察庁 R07 表 3・129)."""
     names = [npa.raw_name(e, k) for e in npa.EDITIONS if e != "R07" for k in npa.keys(e)]
-    names += [npa.raw_name("R07", "age"), sotai.RAW_NAME, survey.RAW_NAME, eijusha.RAW_NAME]
+    names += [npa.raw_name("R07", k) for k in npa.keys("R07")[2:]]  # 表 45・5・6
+    names += [sotai.RAW_NAME, survey.RAW_NAME, eijusha.RAW_NAME]
     names += [moj.raw_name(k) for k in moj.tables()]
     names += [nyukan.raw_stem(y) for y in nyukan.years()]  # 拡張子は取得した中身で決まる
     names += [jinsui.raw_name(k) for k in jinsui_keys()]
@@ -1871,3 +1874,112 @@ def test_mart_does_not_read_the_permanent_resident_table(
     assert result.written == (PANEL_TABLE,)
     assert ctx.tables.read_table(PANEL_TABLE) == before
     assert not [r for r in before if r["source"] == eijusha.SOURCE]
+
+
+# ---- npa_hanzai_tokei: 表 5・6 窃盗／詐欺 手口別 -----------------------------------------------
+
+
+def npa_modus_ctx(fx: SimpleNamespace, **extra: bytes) -> Context:
+    """令和 7 年版の表 3（D-a 詐欺のシートつき）・129・5・6, restricted to the source."""
+    responses = {
+        npa.url("R07", "offenses"): fx.xlsx_bytes(fx.offense_sheets_with_fraud()),
+        npa.url("R07", "theft_modus"): fx.xlsx_bytes(fx.modus_sheets("theft_modus")),
+        npa.url("R07", "fraud_modus"): fx.xlsx_bytes(fx.modus_sheets("fraud_modus")),
+    }
+    base = npa_ctx(fx, **{**responses, **extra})
+    return Context(
+        fetcher=base.fetcher, raw=base.raw, tables=base.tables, sources=frozenset({npa.SOURCE})
+    )
+
+
+def test_fetch_stores_the_modus_tables_once(fx: SimpleNamespace) -> None:
+    ctx = npa_modus_ctx(fx)
+
+    result = PIPELINE.run(Stage.FETCH, ctx)
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    for name in ("R07_005.xlsx", "R07_006.xlsx"):
+        assert f"crime-japan/npa_hanzai_tokei/{name}" in result.written
+        record = next(r for r in ctx.raw.records() if r.name == name)
+        assert record.url == f"https://www.npa.go.jp/toukei/soubunkan/R07/excel/{name}"
+        assert record.license == npa.LICENSE
+        assert ctx.fetcher.requested.count(record.url) == 1
+
+
+def test_stage_writes_the_modus_tables(fx: SimpleNamespace) -> None:
+    ctx = npa_modus_ctx(fx)
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == (OFFENSES_TABLE, FOREIGN_TABLE, THEFT_MODUS_TABLE, FRAUD_MODUS_TABLE)
+    assert THEFT_MODUS_TABLE == "staged/npa/hanzai_tokei_theft_modus"
+    assert FRAUD_MODUS_TABLE == "staged/npa/hanzai_tokei_fraud_modus"
+    theft = ctx.tables.read_table(THEFT_MODUS_TABLE)
+    fraud = ctx.tables.read_table(FRAUD_MODUS_TABLE)
+    assert len(theft) == 8 * 2 and len(fraud) == 2 * 2
+    assert tuple(theft[0]) == npa.MODUS_COLUMNS == tuple(fraud[0])
+    subtotals = sum(
+        int(str(r["recognized_cases"]))
+        for r in theft
+        if (r["level"], r["year"]) == ("subtotal", 2025)
+    )
+    assert subtotals == fx.metrics(300, 2025)[0]  # 表 3 の C 窃盗犯・全国の認知件数
+
+
+def test_stage_does_not_write_a_modus_table_that_disagrees_with_table_3(
+    fx: SimpleNamespace,
+) -> None:
+    sheets = fx.modus_sheets("fraud_modus")
+    sheets["D-a-(1)"][7][2] += 1  # 2024 年の認知件数
+    ctx = npa_modus_ctx(fx, **{npa.url("R07", "fraud_modus"): fx.xlsx_bytes(sheets)})
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == (OFFENSES_TABLE, FOREIGN_TABLE, THEFT_MODUS_TABLE)
+    assert any(
+        s.startswith(f"{FRAUD_MODUS_TABLE}: check failed, not written") and "2024" in s
+        for s in result.skipped
+    )
+    assert FRAUD_MODUS_TABLE not in ctx.tables.list_tables()
+
+
+def test_stage_does_not_write_a_modus_table_without_its_offence_in_table_3(
+    fx: SimpleNamespace,
+) -> None:
+    # 既定の表 3 の合成シートには D-a 詐欺が無い → 表 6 は照合できないので書かない
+    ctx = npa_modus_ctx(fx, **{npa.url("R07", "offenses"): fx.xlsx_bytes(fx.offense_sheets())})
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == (OFFENSES_TABLE, FOREIGN_TABLE, THEFT_MODUS_TABLE)
+    assert any(s.startswith(f"{FRAUD_MODUS_TABLE}: check failed") for s in result.skipped)
+
+
+def test_stage_skips_a_modus_table_whose_layout_is_not_recognised(fx: SimpleNamespace) -> None:
+    wrong = fx.xlsx_bytes(fx.modus_sheets("fraud_modus"))  # 表 6 のファイルが表 5 の名前で来た
+    ctx = npa_modus_ctx(fx, **{npa.url("R07", "theft_modus"): wrong})
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == (OFFENSES_TABLE, FOREIGN_TABLE, FRAUD_MODUS_TABLE)
+    assert any(s.startswith("R07_005.xlsx: layout not recognised") for s in result.skipped)
+    assert THEFT_MODUS_TABLE not in ctx.tables.list_tables()
+
+
+def test_mart_is_the_same_with_and_without_the_modus_tables(fx: SimpleNamespace) -> None:
+    # 手口の次元は panel に無い: staged だけで、mart の行は変わらない
+    with_modus = npa_modus_ctx(fx)
+    without = npa_ctx(
+        fx, **{npa.url("R07", "offenses"): with_modus.fetcher.responses[npa.url("R07", "offenses")]}
+    )
+    for ctx in (with_modus, without):
+        for stage in (Stage.FETCH, Stage.STAGE, Stage.MART):
+            PIPELINE.run(stage, ctx)
+
+    assert THEFT_MODUS_TABLE in with_modus.tables.list_tables()
+    assert THEFT_MODUS_TABLE not in without.tables.list_tables()
+    assert with_modus.tables.read_table(PANEL_TABLE) == without.tables.read_table(PANEL_TABLE)

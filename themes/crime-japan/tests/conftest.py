@@ -25,6 +25,7 @@ LEAVES: dict[str, tuple[str, int]] = {
     "B": ("B　粗暴犯", 200),
     "C": ("C　窃盗犯", 300),
     "D": ("D　知能犯", 50),
+    "D-a": ("D-a　詐欺", 40),  # SHEET_ORDER には無い: 表 6 の照合を試すテストだけが足す
     "E-b-1": ("E-b-1 不同意わいせつ罪（致死傷を含む）", 7),
     "F-28": ("F-28 略取誘拐罪・人身売買", 3),
 }
@@ -190,6 +191,84 @@ def age_sheets(years: tuple[int, ...] = (2024, 2025)) -> dict[str, Rows]:
     return {name: age_sheet(name, years) for name in AGE_CRIMES}
 
 
+# 表 5（窃盗 手口別）・表 6（詐欺 手口別）: sheet name -> (label printed above the header, base).
+# 小計 = 内訳の和、小計の和 = 表 3 の C 窃盗犯（300）／内訳の和 = 表 3 の D-a 詐欺（40）。
+MODUS: dict[str, dict[str, tuple[str, int]]] = {
+    "theft_modus": {
+        "C-a": ("C-a 侵入盗", 100),
+        "C-a-(1)": ("C-a-(1) 空き巣", 60),
+        "C-a-(2)": ("C-a-(2) 侵入盗その他", 40),
+        "C-b": ("C-b 乗り物盗", 50),
+        "C-b-(1)": ("C-b-(1) 自動車盗", 50),
+        "C-c": ("C-c 非侵入盗", 150),
+        "C-c-(1)": ("C-c-(1) 職権盗", 100),
+        "C-c-(2)": ("C-c-(2) 非侵入盗その他", 50),
+    },
+    "fraud_modus": {
+        "D-a-(1)": ("D-a-(1) 売付", 10),
+        "D-a-(2)": ("D-a-(2) 詐欺その他", 30),
+    },
+}
+_MODUS_TITLE = {"theft_modus": ("５", "窃盗"), "fraud_modus": ("６", "詐欺")}
+
+
+def modus_sheet(
+    key: str, name: str, years: tuple[int, ...] = (2024, 2025), *, h30: bool = False
+) -> Rows:
+    """表 5・6 の 1 シート。様式は表 3 と同じ（全国の年次＋当年の都道府県）。都道府県の行は読まない
+    ので北海道と方面の 2 行に縮約。令和 7 年版の表 6 だけ先頭の「総括」行が無く、見出しの
+    「検挙人員」に字間が入る。一部のシートには右端に「確認用」の列がある（C-a）。"""
+    label, base = MODUS[key][name]
+    number, crime = _MODUS_TITLE[key]
+    num = float if h30 else int
+    first = name == next(iter(MODUS[key]))
+    wide = "年次別　府県別" if h30 else "年次別　都道府県別 "
+    title = f"{number}　{wide} {crime}　手口別　認知・検挙件数及び検挙人員"
+    title += "" if first else (" （つづき）" if key == "theft_modus" else "（つづき）")
+    check: list[object] = [None, 0, 0] if name == "C-a" else []
+    rows: Rows = [] if key == "fraud_modus" and not h30 else [[None, "総括118"]]
+    rows.append([None, title])
+    rows.append([None] * 9)
+    rows.append([None, None, label])
+    persons = "検 　挙 　人 　員" if key == "fraud_modus" and not h30 else "検挙人員"
+    rows.append([None, "年次及び\n都道府県", "認知件数", "検挙件数\n検挙率", None, persons])
+    confirm: list[object] = [None, None, "確認用"] if name == "C-a" else []
+    rows.append([None, None, None, None, None, "総数", None, "うち）少年", *confirm])
+    rows.append([None, None, None, None, None, None, "うち）女", None, "うち）女"])
+    rows.append([None, None, None, "%", *([None] * 6 + ["認知", "検挙"] if name == "C-a" else [])])
+    for i, y in enumerate(years):
+        m = metrics(base, y)
+        if h30:
+            era = f"{y - 1988}"
+            ylabel = f"{y}  平成{era}年" if i == 0 else f"{y}      {era}"
+            ylabel += "年" if i == len(years) - 1 and i > 0 else ""
+        else:
+            ylabel = f"{y}　令和{y - 2018}年" if i == 0 else f"{y}  　　{y - 2018}"
+        rows.append([None, ylabel, num(m[0]), m[1] / m[0] * 100, *map(num, m[1:]), *check])
+    rows.append([None] * 9)
+    per_pref = [v // 47 for v in metrics(base, years[-1])]
+    for pref in ("北 海 道", "札　　幌"):
+        rows.append([None, pref, num(per_pref[0]), None, *map(num, per_pref[1:]), *check])
+    return rows
+
+
+def modus_sheets(
+    key: str, years: tuple[int, ...] = (2024, 2025), *, h30: bool = False
+) -> dict[str, Rows]:
+    sheets = {name: modus_sheet(key, name, years, h30=h30) for name in MODUS[key]}
+    if h30:
+        sheets["Sheet1"] = []
+    return sheets
+
+
+def offense_sheets_with_fraud(
+    years: tuple[int, ...] = (2024, 2025), *, h30: bool = False
+) -> dict[str, Rows]:
+    """表 3 に D-a 詐欺のシートを足したもの（表 6 の照合先）。"""
+    sheets = offense_sheets(years, h30=h30)
+    return {**sheets, "D-a": offense_sheet("D-a", years, h30=h30)}
+
+
 def xlsx_bytes(sheets: dict[str, Rows]) -> bytes:
     wb = openpyxl.Workbook()
     wb.remove(wb.active)
@@ -213,6 +292,10 @@ def fx() -> SimpleNamespace:
         age_persons=age_persons,
         age_sheet=age_sheet,
         age_sheets=age_sheets,
+        MODUS=MODUS,
+        modus_sheet=modus_sheet,
+        modus_sheets=modus_sheets,
+        offense_sheets_with_fraud=offense_sheets_with_fraud,
         xlsx_bytes=xlsx_bytes,
     )
 

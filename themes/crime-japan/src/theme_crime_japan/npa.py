@@ -12,6 +12,9 @@ added by appending to ``EDITIONS`` *after* looking at its files — the parsers 
   10 years × 総数／来日外国人／その他の外国人.
 - 表 45「年次別 犯行時の年齢・性別 検挙人員」(令和 7 年版のみ): 罪種 × 10 years × 年齢階級 ×
   計／うち女. 国籍の区別はない（外国人を含む全体）。H4 の間接標準化の基準率の分子。
+- 表 5・6「年次別 都道府県別 窃盗／詐欺 手口別 認知・検挙件数及び検挙人員」(平成 30・令和 7 年版):
+  表 3 と同じ様式で手口ごとに 1 シート。全国の行だけを読む（R6 用）。総数のシートは無く、全体は
+  表 3 の C 窃盗犯／D-a 詐欺。
 """
 
 import io
@@ -49,6 +52,9 @@ class Edition:
     foreign_table_no: int | None = None
     # 年次別 犯行時の年齢・性別 検挙人員 の表番号（None = 取らない）。
     age_table_no: int | None = None
+    # 年次別 都道府県別 窃盗／詐欺 手口別 認知・検挙件数及び検挙人員 の表番号（None = 取らない）。
+    theft_modus_table_no: int | None = None
+    fraud_modus_table_no: int | None = None
     juyo_codes: tuple[str, ...] = JUYO_CODES
     # Path of a table file under ``directory``; older editions use other digits / folders.
     file_pattern: str = "excel/{code}_{no:03d}.{ext}"
@@ -64,12 +70,29 @@ def _editions() -> dict[str, Edition]:
         Edition("H23", 2011, "archive/toukei/keiki/h23", "xls", 133),
         Edition("H24", 2012, "archive/toukei/keiki/h24", "xls"),
         *(Edition(f"H{n}", 1988 + n, f"toukei/soubunkan/h{n}", "xls") for n in range(25, 30)),
-        Edition("H30", 2018, "toukei/soubunkan/h30", "xls", 131),
+        Edition(
+            "H30",
+            2018,
+            "toukei/soubunkan/h30",
+            "xls",
+            131,
+            theft_modus_table_no=5,
+            fraud_modus_table_no=6,
+        ),
         *(
             Edition(f"R{n:02d}", 2018 + n, f"toukei/soubunkan/R{n:02d}", "xlsx")
             for n in range(1, 7)
         ),
-        Edition("R07", 2025, "toukei/soubunkan/R07", "xlsx", 129, age_table_no=45),
+        Edition(
+            "R07",
+            2025,
+            "toukei/soubunkan/R07",
+            "xlsx",
+            129,
+            age_table_no=45,
+            theft_modus_table_no=5,
+            fraud_modus_table_no=6,
+        ),
     ]
     return {e.code: e for e in out}
 
@@ -119,18 +142,30 @@ def prefecture_unit(label: object) -> str:
     return unit
 
 
+# Optional tables: key -> the Edition field with its table number in that edition.
+_OPTIONAL_TABLES: dict[str, str] = {
+    "foreign": "foreign_table_no",
+    "age": "age_table_no",
+    "theft_modus": "theft_modus_table_no",
+    "fraud_modus": "fraud_modus_table_no",
+}
+
+
+def _optional_no(e: Edition, key: str) -> int | None:
+    n = getattr(e, _OPTIONAL_TABLES[key])
+    return n if isinstance(n, int) else None
+
+
 def keys(edition: str) -> tuple[str, ...]:
-    """Tables taken from this edition: 表 3 always, 年次別 外国人 / 年齢・性別 where needed."""
+    """Tables taken from this edition: 表 3 always, the optional tables where needed."""
     e = EDITIONS[edition]
-    optional = (("foreign", e.foreign_table_no), ("age", e.age_table_no))
-    return ("offenses", *(key for key, no in optional if no))
+    return ("offenses", *(key for key in _OPTIONAL_TABLES if _optional_no(e, key)))
 
 
 def table_no(edition: str, key: str) -> int:
     if key == "offenses":
         return OFFENSES_TABLE_NO
-    e = EDITIONS[edition]
-    n = e.age_table_no if key == "age" else e.foreign_table_no
+    n = _optional_no(EDITIONS[edition], key)
     if n is None:
         msg = f"{edition}: the {key} table is not taken from this edition"
         raise ValueError(msg)
@@ -245,7 +280,8 @@ _COUNTS: tuple[tuple[str, int], ...] = (
 _CHECKED: tuple[str, ...] = ("recognized_cases", "cleared_cases", "arrested_persons")
 
 
-def _parse_offense_sheet(name: str, rows: Rows, edition: Edition) -> list[dict[str, object]]:
+def _offense_header(name: str, rows: Rows) -> int:
+    """Row of the header 「年次及び都道府県｜認知件数｜検挙件数 検挙率｜検挙人員」(表 3・5・6)."""
     h = next((i for i, r in enumerate(rows) if _squash(_cell(r, 1)) == "年次及び都道府県"), None)
     if h is None or h == 0:
         msg = f"{name}: header row not found"
@@ -260,6 +296,14 @@ def _parse_offense_sheet(name: str, rows: Rows, edition: Edition) -> list[dict[s
     ):
         msg = f"{name}: header columns changed"
         raise ValueError(msg)
+    return h
+
+
+_YEAR_ROW = re.compile(r"^\s*([0-9]{4})(?:\s|$)")
+
+
+def _parse_offense_sheet(name: str, rows: Rows, edition: Edition) -> list[dict[str, object]]:
+    h = _offense_header(name, rows)
     if not any(_OFFENSES_TITLE.match(_squash(c)) for r in rows[:h] for c in r):
         msg = f"{name}: title is not 表 3 (年次別 都道府県別 罪種別 認知・検挙件数及び検挙人員)"
         raise ValueError(msg)
@@ -278,7 +322,7 @@ def _parse_offense_sheet(name: str, rows: Rows, edition: Edition) -> list[dict[s
         if not label or label in ("%",):
             continue
         # "2017     29" / "2020 　　２": the western year, then the era year after spaces
-        year = re.match(r"^\s*([0-9]{4})(?:\s|$)", str(_cell(r, 1)))
+        year = _YEAR_ROW.match(str(_cell(r, 1)))
         if year:
             unit = "national"
         elif label in _PREF_CODE:
@@ -713,6 +757,211 @@ def check_age_against_offenses(
             other = None if row is None else row["arrested_persons"]
             msg = f"表 45 {AGE_TOTAL_LABEL} {year}: 年齢階級の和 {total} != 表 3 の検挙人員 {other}"
             raise ValueError(msg)
+
+
+# ---- 表 5・6 年次別 都道府県別 窃盗／詐欺 手口別 認知・検挙件数及び検挙人員 -------------------
+
+MODUS_COLUMNS: tuple[str, ...] = (
+    "iso3",
+    "year",
+    "modus_code",
+    "modus_label",
+    "level",
+    "recognized_cases",
+    "cleared_cases",
+    "arrested_persons",
+    "edition",
+    "table_no",
+    "source",
+)
+MODUS_SUBTOTAL = "subtotal"  # 小計のシート（C-a 侵入盗 …）
+MODUS_DETAIL = "detail"  # 内訳のシート（C-a-(1) 空き巣 …）
+
+
+@dataclass(frozen=True)
+class ModusTable:
+    crime: str  # the word in the title: 窃盗 / 詐欺
+    total_code: str  # 表 3 のシートで、この表の全体に当たるもの
+    total_label: str  # その罪名（表 3 の crime_label を照合する）
+    subtotal: re.Pattern[str] | None  # 小計のシート名。None = 表に小計が無い
+    detail: re.Pattern[str]  # 内訳のシート名: (親のコード)-(番号)
+
+
+# 表 5 は 小計 3（C-a 侵入盗・C-b 乗り物盗・C-c 非侵入盗）＋内訳、表 6 は内訳だけ。どちらにも総数の
+# シートは無く、全体は表 3 の C 窃盗犯／D-a 詐欺。
+MODUS_TABLES: dict[str, ModusTable] = {
+    "theft_modus": ModusTable(
+        "窃盗", "C", "窃盗犯", re.compile(r"^C-[a-z]$"), re.compile(r"^(C-[a-z])-\((\d+)\)$")
+    ),
+    "fraud_modus": ModusTable("詐欺", "D-a", "詐欺", None, re.compile(r"^(D-a)-\((\d+)\)$")),
+}
+
+_ModusSeries = dict[int, tuple[int | None, ...]]
+
+
+def _parse_modus_sheet(
+    name: str, rows: Rows, edition: Edition, table: ModusTable, number: int
+) -> tuple[str, _ModusSeries]:
+    """One sheet → (label above the header, {year: 認知件数, 検挙件数, 検挙人員}). 全国の行だけ。"""
+    h = _offense_header(name, rows)
+    title = re.compile(
+        rf"^{number}年次別(都道)?府県別{table.crime}手口別認知・検挙件数及び検挙人員(\(つづき\))?$"
+    )
+    if not any(title.match(_nfkc(c)) for r in rows[:h] for c in r):
+        msg = f"{name}: title is not 表 {number} (年次別 都道府県別 {table.crime} 手口別 …)"
+        raise ValueError(msg)
+    label = _label(_cell(rows[h - 1], 2))
+    if not re.match(rf"^{re.escape(name)} \S", unicodedata.normalize("NFKC", label)):
+        msg = f"{name}: the label above the header is {label!r}, not this sheet's"
+        raise ValueError(msg)
+    series: _ModusSeries = {}
+    for r in rows[h + 1 :]:
+        text = _squash(_cell(r, 1))
+        if not text or text == "%":
+            continue
+        year = _YEAR_ROW.match(str(_cell(r, 1)))
+        if year is None:
+            # The national years end where the prefectures (not read) begin, with 北海道.
+            if text != PREFECTURES[0] or not series:
+                msg = f"{name}: unknown row label {text!r}"
+                raise ValueError(msg)
+            break
+        y = int(year.group(1))
+        if y in series:
+            msg = f"{name}: year {y} is printed twice"
+            raise ValueError(msg)
+        series[y] = tuple(
+            _count(_cell(r, i), f"{name}: {y} {col}") for col, i in _COUNTS[: len(_CHECKED)]
+        )
+    _check_years(list(series), edition, name)
+    return label, series
+
+
+def _modus_sum(
+    series: Mapping[str, _ModusSeries], codes: Sequence[str], year: int, what: str
+) -> tuple[int, ...]:
+    out = []
+    for k, col in enumerate(_CHECKED):
+        values = [series[c][year][k] for c in codes]
+        if any(v is None for v in values):
+            msg = f"{what}: {year} {col} has no figure (欠損記号) but is needed for a check"
+            raise ValueError(msg)
+        out.append(sum(v for v in values if v is not None))
+    return tuple(out)
+
+
+def _check_modus_hierarchy(series: Mapping[str, _ModusSeries], table: ModusTable) -> None:
+    """Every 内訳 has its 小計 sheet (表 5) and is numbered 1..n; 小計 = 内訳の和 for every year."""
+    children: dict[str, list[tuple[int, str]]] = {}
+    for code in series:
+        m = table.detail.match(code)
+        if m:
+            children.setdefault(m.group(1), []).append((int(m.group(2)), code))
+    subtotals = {c for c in series if table.subtotal is not None and table.subtotal.match(c)}
+    parents = subtotals if table.subtotal is not None else {table.total_code}
+    numbered = all(
+        sorted(n for n, _ in kids) == list(range(1, len(kids) + 1)) for kids in children.values()
+    )
+    if set(children) != parents or not numbered:
+        msg = (
+            f"表の階層 (hierarchy) is incomplete: 小計 {sorted(parents)}, "
+            f"内訳 {sorted(c for kids in children.values() for _, c in kids)}"
+        )
+        raise ValueError(msg)
+    for parent in sorted(subtotals):
+        codes = [c for _, c in sorted(children[parent])]
+        for year in series[parent]:
+            whole = _modus_sum(series, [parent], year, parent)
+            parts = _modus_sum(series, codes, year, parent)
+            if whole != parts:
+                msg = f"{parent}: {year} 内訳の和 {parts} != 小計 {whole}"
+                raise ValueError(msg)
+
+
+def parse_modus(sheets: Mapping[str, Rows], edition: str, key: str) -> list[dict[str, object]]:
+    """表 5（key = theft_modus）／表 6（fraud_modus）の全シート → 1 行 = 年 × 手口（全国）。
+
+    シートは表 3 と同じ様式で、都道府県の行は読まない。level は表の階層そのまま: 小計のシート
+    （C-a 侵入盗 …）が ``subtotal``、内訳（C-a-(1) 空き巣 …、表 6 は全部）が ``detail``。
+    検算: 表題、見出し、シートの手口名がシート名で始まる、年が年版の年まで連続、階層が揃う（内訳の
+    番号が 1 から続く）、小計 = 内訳の和（各年、認知件数・検挙件数・検挙人員）。欠損記号は NULL に
+    するが、検算に要るセルが NULL なら止まる（0 とは読まない）。表 3 との照合は
+    ``check_modus_against_offenses``。
+    """
+    e = EDITIONS[edition]
+    table = MODUS_TABLES[key]
+    number = table_no(edition, key)
+    labels: dict[str, str] = {}
+    series: dict[str, _ModusSeries] = {}
+    for raw_name_, rows in sheets.items():
+        if not rows:
+            continue  # H30 has an empty trailing "Sheet1"
+        name = re.sub(r"\s+", "", unicodedata.normalize("NFKC", raw_name_))
+        is_subtotal = table.subtotal is not None and table.subtotal.match(name)
+        if not is_subtotal and not table.detail.match(name):
+            msg = f"{raw_name_}: unexpected sheet in 表 {number}"
+            raise ValueError(msg)
+        if name in series:
+            msg = f"{name}: duplicate sheet after normalising the name"
+            raise ValueError(msg)
+        labels[name], series[name] = _parse_modus_sheet(name, rows, e, table, number)
+    _check_modus_hierarchy(series, table)
+    out: list[dict[str, object]] = []
+    for name, by_year in series.items():
+        level = MODUS_DETAIL if table.detail.match(name) else MODUS_SUBTOTAL
+        for year, values in by_year.items():
+            row: dict[str, object] = {
+                "iso3": "JPN",
+                "year": year,
+                "modus_code": name,
+                "modus_label": labels[name],
+                "level": level,
+            }
+            row |= dict(zip(_CHECKED, values, strict=True))
+            out.append(row | {"edition": e.code, "table_no": number, "source": SOURCE})
+    return out
+
+
+def check_modus_against_offenses(
+    modus: Sequence[Mapping[str, object]], offenses: Sequence[Mapping[str, object]], key: str
+) -> None:
+    """表 5・6 の全体 = 同じ年版の表 3 の C 窃盗犯／D-a 詐欺（全国、全年、3 指標）。
+
+    全体は表 5 では小計 3 つの和、表 6 では内訳の和。表 3 のシートの罪名も照合する。
+    """
+    table = MODUS_TABLES[key]
+    top = MODUS_DETAIL if table.subtotal is None else MODUS_SUBTOTAL
+    summed: dict[tuple[str, int], list[int]] = {}
+    for r in modus:
+        if r["level"] != top:
+            continue
+        cell = summed.setdefault((str(r["edition"]), int(str(r["year"]))), [0] * len(_CHECKED))
+        for k, col in enumerate(_CHECKED):
+            if r[col] is None:
+                msg = f"{key}: {r['modus_code']} {r['year']} {col} has no figure, cannot check"
+                raise ValueError(msg)
+            cell[k] += int(str(r[col]))
+    if not summed:
+        msg = f"{key}: no rows to check against 表 3"
+        raise ValueError(msg)
+    whole: dict[tuple[str, int], Mapping[str, object]] = {}
+    for r in offenses:
+        if r["crime_code"] == table.total_code and r["unit"] == "national":
+            whole[(str(r["edition"]), int(str(r["year"])))] = r
+    for (edition, year), values in sorted(summed.items()):
+        where = f"{key} {edition} {year}"
+        row = whole.get((edition, year))
+        if row is None:
+            msg = f"{where}: 表 3 has no {table.total_code} row for this edition and year"
+            raise ValueError(msg)
+        label = unicodedata.normalize("NFKC", _label(row["crime_label"]))
+        if label != f"{table.total_code} {table.total_label}":
+            msg = f"{where}: 表 3 {table.total_code} should be {table.total_label}, is {label!r}"
+            raise ValueError(msg)
+        for k, col in enumerate(_CHECKED):
+            if row[col] != values[k]:
+                msg = f"{where} {col}: 手口の和 {values[k]} != 表 3 {table.total_code} {row[col]}"
+                raise ValueError(msg)
 
 
 # ---- mart rows for marts/crime_japan_panel -----------------------------------------------
