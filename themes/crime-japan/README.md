@@ -1,5 +1,5 @@
 # theme: crime-japan
-設計: `design/themes/crime-japan.md`。採用済みソース（2026-11-29）: 警察庁 犯罪統計書（表 3、年次別 外国人、表 45 年齢・性別）、法務省 犯罪白書 資料 1-1・1-2、e-Stat 人口推計（全国の総人口・日本人人口、年齢各歳 × 男女別、都道府県別）、e-Stat 在留外国人統計（全国総数、年齢 × 男女別、都道府県別、在留資格 × 性別 × 年齢）、警察庁 組織犯罪の情勢 図表 3-10、警察白書 令和 8 年版 図表 4-10、e-Stat 出入国管理統計 年報「出国外国人の滞在期間（短期滞在者）」（2012–2021 年）、治安に関する世論調査・アンケートの手入力表（内閣府・警察庁）と照合用の警察白書 平成 30 年版 図表特-34。一覧と staged・mart の表は `themes/crime-japan/CLAUDE.md`、各ソースの URL・ライセンス・取得の記録は `design/data-sources.md` を正とする。
+設計: `design/themes/crime-japan.md`。採用済みソース（2026-11-29）: 警察庁 犯罪統計書（表 3、年次別 外国人、表 45 年齢・性別。2026-12-01 に表 5・6 窃盗／詐欺 手口別を追加、R6 用）、法務省 犯罪白書 資料 1-1・1-2、e-Stat 人口推計（全国の総人口・日本人人口、年齢各歳 × 男女別、都道府県別）、e-Stat 在留外国人統計（全国総数、年齢 × 男女別、都道府県別、在留資格 × 性別 × 年齢）、警察庁 組織犯罪の情勢 図表 3-10、警察白書 令和 8 年版 図表 4-10、e-Stat 出入国管理統計 年報「出国外国人の滞在期間（短期滞在者）」（2012–2021 年）、治安に関する世論調査・アンケートの手入力表（内閣府・警察庁）と照合用の警察白書 平成 30 年版 図表特-34。一覧と staged・mart の表は `themes/crime-japan/CLAUDE.md`、各ソースの URL・ライセンス・取得の記録は `design/data-sources.md` を正とする。
 ```bash
 uv run socioscope themes                    # crime-japan が出る
 uv run socioscope run crime-japan fetch     # 手入力表を除く上のソースの raw を data/raw/crime-japan/<source>/ へ（raw にあるものは取り直さない）。ローカルで実行する
@@ -25,3 +25,4 @@ uv run socioscope run crime-japan mart      # → data/marts/crime_japan_panel.p
 - [R3b: R3 の点検、14 歳の実数と在留資格で分けた標準化（探索的）](reports/2026-11-29-r3b-status-split.md)
 - [R4: 都道府県 × 年パネル（H5）](reports/2026-11-29-r4-prefecture.md)
 - [R5: 治安の認識と件数の 10 年の増減（H6）](reports/2026-11-29-r5-perception.md)
+- [R6: 2019 年の水準に戻った・上回ったのは、どの罪種・手口か（探索的）](reports/2026-12-01-r6-trend-change.md)

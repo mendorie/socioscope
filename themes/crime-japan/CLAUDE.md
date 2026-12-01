@@ -1,6 +1,6 @@
 # themes/crime-japan
 設計（問い・事前登録仮説 H1〜H6・用語と区分・判定基準）: `design/themes/crime-japan.md`。規約: root `CLAUDE.md`、`.claude/rules/themes.md`。
-データソースの調査記録: `design/data-sources.md`（候補表の crime-japan 行。採用時に「採用ソースの記録」へ節を足す）。採用済み（2026-11-29）: 警察庁 犯罪統計書（表 3、年次別 外国人、表 45 年齢・性別）、法務省 犯罪白書 資料 1-1・1-2、e-Stat 人口推計（全国の総人口・日本人人口、年齢各歳 × 男女別の総人口 2016–2025 年、都道府県別の総人口 2012–2025 年）、e-Stat 在留外国人統計（各年末の全国総数、年齢 × 男女別 2016–2025 年末、都道府県別 2012–2025 年末）、警察庁 組織犯罪の情勢 図表 3-10（来日外国人の在留資格別検挙人員 2016–2025 年）、治安に関する世論調査・アンケートの手入力表（内閣府 2004〜2021 年の 5 回、警察庁 2021〜2025 年）と、その照合用の警察白書 平成 30 年版 図表特-34、e-Stat 出入国管理統計 年報「出国外国人の滞在期間（短期滞在者）」の総数の行（2012–2021 年、R2b 用）、警察白書 令和 8 年版 図表 4-10（永住者の検挙件数・検挙人員 2016–2025 年、R3b の点検用）。
+データソースの調査記録: `design/data-sources.md`（候補表の crime-japan 行。採用時に「採用ソースの記録」へ節を足す）。採用済み（2026-11-29）: 警察庁 犯罪統計書（表 3、年次別 外国人、表 45 年齢・性別。2026-12-01 に表 5・6 窃盗／詐欺 手口別を追加、R6 用）、法務省 犯罪白書 資料 1-1・1-2、e-Stat 人口推計（全国の総人口・日本人人口、年齢各歳 × 男女別の総人口 2016–2025 年、都道府県別の総人口 2012–2025 年）、e-Stat 在留外国人統計（各年末の全国総数、年齢 × 男女別 2016–2025 年末、都道府県別 2012–2025 年末）、警察庁 組織犯罪の情勢 図表 3-10（来日外国人の在留資格別検挙人員 2016–2025 年）、治安に関する世論調査・アンケートの手入力表（内閣府 2004〜2021 年の 5 回、警察庁 2021〜2025 年）と、その照合用の警察白書 平成 30 年版 図表特-34、e-Stat 出入国管理統計 年報「出国外国人の滞在期間（短期滞在者）」の総数の行（2012–2021 年、R2b 用）、警察白書 令和 8 年版 図表 4-10（永住者の検挙件数・検挙人員 2016–2025 年、R3b の点検用）。
 
 ## 構成
 ```
@@ -12,6 +12,7 @@ src/theme_crime_japan/
   npa.py        警察庁 犯罪統計書（表 3 罪種別・都道府県別、年次別 外国人）の純粋変換。`EDITIONS`（年版 → URL・拡張子・
                 表番号。実ファイルで確認した平成 17 年版と平成 23〜令和 7 年版）、`PREFECTURES` / `prefecture_unit`（都道府県名の表記ゆれ → `pref:NN`。他の統計表でも使う）、`JUYO_CODES`、`KNOWN_DEFECTS`（元ファイルの誤記）、`parse_offenses` / `parse_foreign`（検算つき）、`build_panel_rows`。
                 表 45（年齢階級 × 性別の検挙人員、令和 7 年版のみ）は `parse_age` / `check_age_against_offenses`（表 3 の検挙人員と照合）
+                表 5・6（窃盗／詐欺 手口別、平成 30・令和 7 年版、全国の行だけ、R6 用）は `MODUS_TABLES`、`parse_modus(sheets, edition, key)`（key = `theft_modus` / `fraud_modus`。fail-closed: 表題・見出し・シート名・手口名・年の連続・階層、小計 = 内訳の和）、`check_modus_against_offenses`（手口の和 = 同じ年版の表 3 の C 窃盗犯／D-a 詐欺、全年・3 指標）
   moj.py        法務省 犯罪白書 令和 7 年版 資料 1-1（刑法犯の年次系列）・資料 1-2（罪名別）の純粋変換。`parse_totals` /
                 `parse_offenses`（検算つき。断絶の年は表の注に結び付け、注が変わると止まる）、`build_panel_rows`
                 （1995 年以前だけ。`KNOWN_TOTAL_DIFFS` = 2 表の既知の食い違い）
@@ -68,10 +69,12 @@ src/theme_crime_japan/
                 a20261129_r5_perception.py（H6 の判定: 系列 (A) 内閣府面接・(B) 警察庁ネットごとに (i) 公表の「悪くなった」小計と (ii) (Y−1)÷(Y−11)−1、「過半」= 半数超、感度 Y÷(Y−10)、別掲 cao_mail・よくなった・時点間の向き・1 年変化（探索的）、H6b、図 3 枚。staged/survey 2 表と mart を読む。純粋関数と判定は tests/test_analysis_r5.py）
                 a20261129_r3b_status_split.py（R3 の点検、事前登録外・探索的・判定語なし: (1) 14 歳の実数で R3 の主仕様を再計算、(2) 来日外国人（3 資格以外）／定着居住者（永住者・永住者の配偶者等・特別永住者）に分けた未調整の比・期待検挙人員・SIR・分解・構成、図 2 枚。R3 の build_years に staged/estat/zairyu_status_age を足し、R3 の年齢別の表・2 群の和との照合で止まる。テストは tests/test_analysis_r3b.py）
                 a20261129_r2b_short_stay.py（H3 の併記 3 の部分的な計算、2012–2021、探索的・判定語なし: 短期滞在者の年平均人数 V（出国者の滞在期間の階級 × 滞在日数の下限・中点・上限、年の日数で頭打ち、不詳は入れない）を在留外国人数に足した分母で、外国人計・来日のみの率と 2012 年起点の比、3 月以内までの版、R2 の損益分岐の検算、図 3 枚。mart と staged/estat/nyukan_short_stay を読み、check_years・V = 0 が R2 と一致・比の分解の恒等式で止まる。R2 の関数を import。テストは tests/test_analysis_r2b.py）
+                a20261201_r6_trend_change.py（R6、事前登録外・探索的・判定語なし: 表 3 の包括罪種 A〜F・2019 年 1,000 件以上の細目、表 5 の小計・内訳、表 6 の内訳（2019 年 1,000 件以上）について、2019 → 2025・2021 → 2025 年の寄与（足すと刑法犯総数の差になる A〜D・E（新設除く）・新設 2 罪種・F の 7 区分と、細目・手口の別表）、2025 ÷ 2019 の区分（上回る／同じ水準／下回る）、2016–19 年（感度 2012–19 年）の対数線形の延長値との比、2021 ÷ 2019 と 2025 ÷ 2021 の 2 × 2、型 (a)(b)(d)、閾値未満の系列の件数（参考）、分類の運用が変わった疑いのある 4 手口（職権・留守宅・職権盗・募集）の年次の別掲、図 4 枚。2012–2015 年はその年を含む最新の年版から読み、全年版の重複年の値と見出し・A〜F の和・mart・表 5・6 の和と表 3・R1 の値の照合で止まる。R1 の関数を import。テストは tests/test_analysis_r6.py）
                 a20261129_note_figures.py（note 記事用の図 3 枚 note_r5_perception / note_r3_ratios / note_r4_changes。report の図と同じ数値で表記だけ平易にしたもの。新しい推定なし、R3・R4・R5 の関数を import。テストは tests/test_analysis_note_figures.py）
 queries/        DuckDB 用 SQL（? バインド）
 reports/        <yyyy-mm-dd>-<slug>.md ＋ figures/
                 2026-11-29-summary.md: R1〜R5・R2b・R3b の総括（既存の report・stdout の数値の引用だけで、新しい計算と analysis スクリプトは無い）
+                2026-12-01-r6-trend-change.md: R6（2019 年の水準に戻った・上回った罪種・手口、探索的）。stdout は同名の .stdout.txt、図は figures/r6_*.png
 tests/          conftest.py（実ファイルの様式を縮約したシートをテスト内で組み立てる。値は合成）＋ Fake による状態テスト
 ```
 
@@ -85,6 +88,8 @@ tests/          conftest.py（実ファイルの様式を縮約したシート�
 | `staged/estat/jinsui_national` | year×group×sex×file | iso3, year, group（total / japanese）, sex（both / male / female）, population_thousand（千人。推計のない年は NULL）, excludes_okinawa（1945–1971 年）, file, source。1920–2025 年。重複年（2000・2020）は両方のファイルの行を持つ |
 | `staged/estat/zairyu_national` | year | iso3, year, as_of（`<年>-12-31`）, foreign_residents（中長期在留者＋特別永住者。短期滞在者を含まない）, file, source。2012–2025 年 |
 | `staged/npa/hanzai_tokei_age` | year×crime_label×age_class×sex | iso3, year, crime_label（表 45 の罪種: 刑法犯総数 / 殺人 / 強盗 / 不同意性交等 / 暴行 / 傷害 / 脅迫 / 恐喝 / 窃盗 / 詐欺 / 横領 / 賭博）, age_class（`14-15` / `16-17` / `18-19` / `20-24` / `25-29` / `30-39` / `40-49` / `50-59` / `60+`。犯行時の年齢）, sex（male = 計 − うち女 / female）, arrested_persons, edition, table_no, source。2016–2025 年、2,160 行。**国籍の区別はない（外国人を含む全体）**。刑法犯総数の年ごとの和は `hanzai_tokei_offenses` の最新年版の検挙人員と一致（合わなければ stage が書かない）。mart には載せない |
+| `staged/npa/hanzai_tokei_theft_modus` | year×modus_code×edition | iso3, year, modus_code（表 5 のシート名: `C-a` / `C-a-(1)` …）, modus_label（シートの手口名、表記のまま: `C-a 侵入盗` / `C-a-(1) 空き巣` …）, level（`subtotal` = 小計のシート C-a 侵入盗・C-b 乗り物盗・C-c 非侵入盗 / `detail` = 内訳 46）, recognized_cases, cleared_cases, arrested_persons, edition（`H30` = 2009–2018 年 / `R07` = 2016–2025 年）, table_no, source。980 行（49 × 10 年 × 2 年版）。**全国の行だけ。重複年 2016–2018 は年版ごとに 2 行ある**（値は全セル一致。使う側で年版を選ぶ）。**subtotal と detail を足すと二重になる**。表に総数の行は無く、小計 3 つの和 = `hanzai_tokei_offenses` の同じ年版の `C`（窃盗犯）。小計 = 内訳の和と、表 3 との一致（全年・3 指標）が通らなければ stage が書かない。手口のコード・名称・階層は 2 年版で同じ。mart には載せない |
+| `staged/npa/hanzai_tokei_fraud_modus` | year×modus_code×edition | 列は theft_modus と同じ。modus_code は表 6 のシート名 `D-a-(1)`〜`D-a-(14)`（売付 / 借用 / 不動産利用 / 有価証券等利用 / 買受け / 無銭 / 募集 / 職権 / 釣銭・両替 / 留守宅 / 保険 / 横取り / 受託 / 詐欺その他）、level は全部 `detail`（表に小計・総数が無い）。280 行（14 × 10 年 × 2 年版）。内訳 14 の和 = `hanzai_tokei_offenses` の同じ年版の `D-a`（詐欺）と全年・3 指標で一致したときだけ書く。**この区分は特殊詐欺・SNS 型投資詐欺の統計の区分とは別**（対応づけない）。mart には載せない |
 | `staged/estat/jinsui_age` | year×age×sex | iso3, year, age（0〜99、100 = 100 歳以上）, sex（male / female）, population_thousand（総人口、千人、各年 10 月 1 日）, file, source。2016–2025 年、2,020 行。各歳は千人単位の丸めで、和は `jinsui_national` の総数と最大 8 千人ずれる（総数の行そのものは一致）。6 ファイルが揃わなければ書かない。mart には載せない |
 | `staged/estat/zairyu_age` | year×年齢区分×sex | iso3, year, as_of, age_lo, age_hi（NULL = 以上）, age_label（`17` / `10-14` / `80+` / `unknown`）, sex（male / female / other）, foreign_residents, file, source。2016–2025 年末、1,180 行。**2021 年末までは各歳（age_lo = age_hi、80 歳以上は一括）、2022 年末からは 5 歳階級**。年齢不詳（2016・2017 年末、age_lo = NULL）と性別 other（2022 年末以降）も行として残す。年ごとの和は `zairyu_national` と一致（合わない年は書かない）。mart には載せない |
 | `staged/estat/jinsui_pref` | year×unit | iso3, year, unit（`pref:NN`）, population_thousand（総人口・男女計、千人、各年 10 月 1 日）, file, source。2012–2025 年、658 行（14 年 × 47）。千人単位の丸めで、都道府県の和は `jinsui_national` の総人口と最大 4 千人ずれる（表の全国の行そのものは一致）。重複年（2020 年）は 2 ファイルの一致を確かめて後のファイルを採る。3 ファイルが揃わなければ書かない。mart には載せない |
