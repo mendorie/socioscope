@@ -8,7 +8,18 @@ run. Sources are adopted one by one after `/new-source` checks licence and table
 
 from socioscope_core.core.pipeline import Context, Stage, StageResult
 from socioscope_core.ports.fetcher import FetchError
-from theme_crime_japan import eijusha, jinsui, moj, npa, nyukan, sotai, survey, zairyu
+from theme_crime_japan import (
+    eijusha,
+    higai,
+    jinsui,
+    moj,
+    npa,
+    nyukan,
+    sotai,
+    survey,
+    tokushu,
+    zairyu,
+)
 
 THEME = "crime-japan"
 PANEL_TABLE = "marts/crime_japan_panel"
@@ -55,6 +66,8 @@ def fetch(ctx: Context) -> StageResult:
     written, skipped, notes = _fetch_nyukan(ctx, written, skipped, notes)
     written, skipped, notes = _fetch_survey(ctx, written, skipped, notes)
     written, skipped, notes = _fetch_eijusha(ctx, written, skipped, notes)
+    written, skipped, notes = _fetch_higai(ctx, written, skipped, notes)
+    written, skipped, notes = _fetch_tokushu(ctx, written, skipped, notes)
     return StageResult(
         stage=Stage.FETCH, written=tuple(written), skipped=tuple(skipped), notes=tuple(notes)
     )
@@ -73,6 +86,8 @@ def stage(ctx: Context, manual: survey.ManualTables | None = None) -> StageResul
     written, skipped = _stage_nyukan(ctx, written, skipped)
     written, skipped = _stage_survey(ctx, manual, written, skipped)
     written, skipped = _stage_eijusha(ctx, written, skipped)
+    written, skipped = _stage_higai(ctx, written, skipped)
+    written, skipped = _stage_tokushu(ctx, written, skipped)
     return StageResult(stage=Stage.STAGE, written=tuple(written), skipped=tuple(skipped))
 
 
@@ -959,4 +974,160 @@ def _stage_eijusha(
         return written, skipped
     ctx.tables.write_table(EIJUSHA_TABLE, rows)
     written.append(EIJUSHA_TABLE)
+    return written, skipped
+
+
+# ---- npa_hanzai_tokei 表 52: 年次別 財物被害額及び被害回復額（R6b の被害額）---------------------
+
+# staged だけ（mart は読まない）。3 年版をつなぎ、年版ごとの行をそのまま持つ（重複年を選ばない）。
+HIGAI_TABLE = "staged/npa/hanzai_tokei_property_damage"
+
+
+def _fetch_one_xlsx(
+    ctx: Context, source: str, name: str, url: str, license: str
+) -> tuple[str | None, str | None]:
+    """One published xlsx into raw unless it is already there → (written path, skip reason)."""
+    try:
+        payload = ctx.fetcher.fetch(url)
+    except FetchError as e:
+        return None, f"{name}: {e}"
+    if not payload.startswith(_XLSX_MAGIC):
+        # An error page served with HTTP 200 must not enter raw / the manifest.
+        return None, f"{name}: non-xlsx payload"
+    rec = ctx.raw.put(
+        theme=THEME, source=source, name=name, url=url, license=license, payload=payload
+    )
+    return rec.relative_path, None
+
+
+def _fetch_higai(
+    ctx: Context, written: list[str], skipped: list[str], notes: list[str]
+) -> tuple[list[str], list[str], list[str]]:
+    if not ctx.wants(higai.SOURCE):
+        return written, skipped, notes
+    kept: list[str] = []
+    for edition in higai.EDITIONS:
+        name = higai.raw_name(edition)
+        if ctx.raw.get(theme=THEME, source=higai.SOURCE, name=name) is not None:
+            kept.append(name)
+            continue
+        path, reason = _fetch_one_xlsx(ctx, higai.SOURCE, name, higai.url(edition), higai.LICENSE)
+        written += [path] if path else []
+        skipped += [reason] if reason else []
+    if kept:
+        notes.append(f"npa 表 52: {len(kept)} already in raw, not fetched again: {', '.join(kept)}")
+    return written, skipped, notes
+
+
+def _stage_higai(
+    ctx: Context, written: list[str], skipped: list[str]
+) -> tuple[list[str], list[str]]:
+    if not ctx.wants(higai.SOURCE):
+        return written, skipped
+    payloads = {
+        e: ctx.raw.get(theme=THEME, source=higai.SOURCE, name=higai.raw_name(e))
+        for e in higai.EDITIONS
+    }
+    missing = [e for e, p in payloads.items() if p is None]
+    skipped += [f"{higai.raw_name(e)}: raw missing (run fetch)" for e in missing]
+    if missing:
+        return written, skipped  # 3 年版が揃わなければ書かない（重複年の照合ができない）
+    if OFFENSES_TABLE not in ctx.tables.list_tables():
+        skipped.append(
+            f"{HIGAI_TABLE}: cannot be checked, not written "
+            f"({OFFENSES_TABLE} missing: run stage for {npa.SOURCE} first)"
+        )
+        return written, skipped
+    offenses = ctx.tables.read_table(OFFENSES_TABLE)
+    rows: list[dict[str, object]] = []
+    for edition, payload in payloads.items():
+        name = higai.raw_name(edition)
+        try:
+            sheets = npa.workbook_sheets(payload or b"", "xlsx")
+            parsed = higai.parse(sheets, edition)
+            per_case = higai.per_case(sheets, edition)
+        except ValueError as e:
+            skipped.append(f"{name}: layout not recognised ({e})")
+            return written, skipped
+        # 被害額 ÷ 1 件当たり = 同じ年版の表 3 の認知件数（表 52 の罪種の範囲の確認）
+        try:
+            higai.check_against_offenses(parsed, per_case, offenses)
+        except ValueError as e:
+            skipped.append(f"{HIGAI_TABLE}: check failed, not written ({e})")
+            return written, skipped
+        rows += parsed
+    try:
+        higai.check_overlap(rows)
+    except ValueError as e:
+        skipped.append(f"{HIGAI_TABLE}: check failed, not written ({e})")
+        return written, skipped
+    ctx.tables.write_table(HIGAI_TABLE, rows)
+    written.append(HIGAI_TABLE)
+    return written, skipped
+
+
+# ---- npa_tokushu_sagi: 警察庁 特殊詐欺の認知・検挙状況等（統計データ xlsx、R6b）-----------------
+
+# staged だけ（mart は読まない）。TOKUSHU = 令和 7 年までの整理（SNS 型を含まない）の総数と
+# 10 手口、SNS = 令和 8 年上半期の資料に載る SNS 型投資詐欺・SNS 型ロマンス詐欺（2023–2025 年の
+# 確定値）。
+TOKUSHU_TABLE = "staged/npa/tokushu_sagi"
+SNS_TABLE = "staged/npa/sns_sagi"
+
+
+def _fetch_tokushu(
+    ctx: Context, written: list[str], skipped: list[str], notes: list[str]
+) -> tuple[list[str], list[str], list[str]]:
+    if not ctx.wants(tokushu.SOURCE):
+        return written, skipped, notes
+    kept: list[str] = []
+    for e in tokushu.EDITIONS.values():
+        if ctx.raw.get(theme=THEME, source=tokushu.SOURCE, name=e.raw_name) is not None:
+            # A published release: one download each, not one per run.
+            kept.append(e.raw_name)
+            continue
+        path, reason = _fetch_one_xlsx(ctx, tokushu.SOURCE, e.raw_name, e.url, tokushu.LICENSE)
+        written += [path] if path else []
+        skipped += [reason] if reason else []
+    if kept:
+        notes.append(f"tokushu: {len(kept)} already in raw, not fetched again: {', '.join(kept)}")
+    return written, skipped, notes
+
+
+def _stage_tokushu(
+    ctx: Context, written: list[str], skipped: list[str]
+) -> tuple[list[str], list[str]]:
+    if not ctx.wants(tokushu.SOURCE):
+        return written, skipped
+    parsed: dict[str, list[dict[str, object]]] = {}
+    for e in tokushu.EDITIONS.values():
+        payload = ctx.raw.get(theme=THEME, source=tokushu.SOURCE, name=e.raw_name)
+        if payload is None:
+            skipped.append(f"{e.raw_name}: raw missing (run fetch)")
+            continue
+        try:
+            parsed[e.code] = tokushu.parse(npa.workbook_sheets(payload, "xlsx"), e.code)
+        except ValueError as err:
+            skipped.append(f"{e.raw_name}: layout not recognised ({err})")
+    main, previous = parsed.get(tokushu.MAIN), parsed.get(tokushu.PREVIOUS)
+    if main is None or previous is None:
+        return written, skipped  # 前の年版と照合できなければ書かない
+    try:
+        tokushu.check_overlap(main, previous)
+    except ValueError as err:
+        skipped.append(f"{TOKUSHU_TABLE}: check failed, not written ({err})")
+        return written, skipped
+    ctx.tables.write_table(TOKUSHU_TABLE, main)
+    written.append(TOKUSHU_TABLE)
+    r08 = parsed.get(tokushu.NEXT_SCHEME)
+    if r08 is None:
+        return written, skipped
+    # r08 の総数 − SNS 型 = r07 の総数、2024 年までの手口別が一致、のときだけ SNS 型を書く。
+    try:
+        tokushu.check_schemes(main, r08)
+    except ValueError as err:
+        skipped.append(f"{SNS_TABLE}: check failed, not written ({err})")
+        return written, skipped
+    ctx.tables.write_table(SNS_TABLE, tokushu.sns_rows(r08))
+    written.append(SNS_TABLE)
     return written, skipped

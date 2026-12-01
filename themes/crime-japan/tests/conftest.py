@@ -1567,3 +1567,311 @@ def efx() -> SimpleNamespace:
         sheets=eijusha_sheets,
         xlsx=lambda over=None: xlsx_bytes(eijusha_sheets(over)),
     )
+
+
+# ---- 警察庁 犯罪統計書 表 52 年次別 財物被害額及び被害回復額（実ファイルの様式、値は合成）------
+
+HIGAI_CRIMES = ("総数", "強盗", "恐喝", "窃盗", "詐欺", "横領", "占有離脱物横領")
+HIGAI_YEARS = {
+    "R07": tuple(range(2021, 2026)),
+    "R05": tuple(range(2019, 2024)),
+    "R02": tuple(range(2016, 2021)),
+}
+# 表 3 のシート（1 件当たりの被害額の分母 = 認知件数の照合先）
+HIGAI_CODES = {"強盗": "A-b", "窃盗": "C", "詐欺": "D-a"}
+HIGAI_NOTE = (
+    "注１　「被害額」は、被害発生時における時価（公定価格のあるものはそれによる。）で計上してある。"
+)
+
+
+def higai_cells(crime: str, year: int) -> tuple[int, int, int, int]:
+    """(被害額, 回復額, 現金の被害額, 現金の回復額) 千円。総数 = 6 罪種の和。"""
+    if crime == "総数":
+        parts = [higai_cells(c, year) for c in HIGAI_CRIMES[1:]]
+        return (
+            sum(p[0] for p in parts),
+            sum(p[1] for p in parts),
+            sum(p[2] for p in parts),
+            sum(p[3] for p in parts),
+        )
+    d = (HIGAI_CRIMES.index(crime) * 1000 + year) * 100
+    return d, d // 10, d // 2, d // 20
+
+
+def higai_cases(crime: str, year: int) -> int:
+    code = HIGAI_CODES.get(crime)
+    return metrics(LEAVES[code][1], year)[0] if code else 100 + HIGAI_CRIMES.index(crime)
+
+
+def higai_sheets(
+    edition: str = "R07",
+    over: dict[tuple[str, int, int], object] | None = None,
+    per_case: dict[tuple[str, int], float] | None = None,
+) -> dict[str, Rows]:
+    """表 52 のシート。令和 7 年版は A 列から、令和 5・2 年版は B 列からで右に「計算用」の表と、
+    注の下に確認用の表が付く。*over* = {(罪種, 年, 0〜3): セル}、*per_case* = {(罪種, 年): 円}。"""
+    over, per_case = over or {}, per_case or {}
+    old = edition != "R07"
+    pad: list[object] = [None] if old else []
+    rows: Rows = []
+    if old:
+        rows.append([None, "被害330"])
+        rows.append([None, None, "52　年次別  財物被害額及び被害回復額"])
+        rows.append([*[None] * 11, "計算用"])
+    else:
+        rows.append([None, "52　年次別  財物被害額及び被害回復額"])
+        rows.append([None] * 7)
+    rows.append([*pad, "罪種及び年次", None, "総被害額", None, None, "うち）現金", None])
+    rows.append(
+        [
+            *pad,
+            None,
+            None,
+            "被害額\n(千円)",
+            "回復額\n(千円)",
+            "１件当たりの\n被害額(円)",
+            "被害額\n(千円)",
+            "回復額\n(千円)",
+            *([None, None, "年次", "認知", "一件当たりの被害額", None, "総数確認"] if old else []),
+        ]
+    )
+    for crime in HIGAI_CRIMES:
+        for i, year in enumerate(HIGAI_YEARS[edition]):
+            cells = [over.get((crime, year, k), v) for k, v in enumerate(higai_cells(crime, year))]
+            pc = per_case.get(
+                (crime, year), higai_cells(crime, year)[0] * 1000 / higai_cases(crime, year)
+            )
+            side: list[object] = (
+                [None, crime if i == 0 else None, f"{year}年", 7, 1.5] if old else []
+            )
+            rows.append(
+                [*pad, crime if i == 0 else None, f"{year}年", *cells[:2], pc, *cells[2:], *side]
+            )
+        rows.append([None] * 8)
+    rows.append([*pad, HIGAI_NOTE])
+    rows.append([*pad, "　２ (1)「回復額」は、検挙した事件について計上したもので、"])
+    if old:
+        rows.append([None] * 8)
+        for i, year in enumerate(HIGAI_YEARS[edition]):
+            rows.append([None, "総数" if i == 0 else None, f"{year}年", 0, 0, None, 0, 0])
+    return {"052" if edition == "R07" else "52": rows}
+
+
+@pytest.fixture
+def hfx() -> SimpleNamespace:
+    """Builders for 犯罪統計書 表 52."""
+    return SimpleNamespace(
+        CRIMES=HIGAI_CRIMES,
+        YEARS=HIGAI_YEARS,
+        CODES=HIGAI_CODES,
+        cells=higai_cells,
+        cases=higai_cases,
+        sheets=higai_sheets,
+        xlsx=lambda edition="R07", over=None, per_case=None: xlsx_bytes(
+            higai_sheets(edition, over, per_case)
+        ),
+    )
+
+
+# ---- 警察庁「特殊詐欺の認知・検挙状況等について」統計データ（実ファイルの様式、値は合成）------
+
+# (series, 手口名, 形態別の表が続くか, 最初の年, 年次の表の被害額の見出し, 月別の表の被害額の行)
+TK_TYPES: dict[str, tuple[str, bool, int, str, str]] = {
+    "sns_investment": ("ＳＮＳ型投資詐欺", False, 2023, "eff", "eff"),
+    "sns_romance": ("ＳＮＳ型ロマンス詐欺", False, 2023, "eff", "eff"),
+    "nise_keisatsu": ("ニセ警察詐欺", False, 2025, "eff", "eff"),
+    "oreore": ("オレオレ詐欺", True, 2004, "h22", "both"),
+    "yochokin": ("預貯金詐欺", False, 2020, "eff", "both"),
+    "kakuu_ryokin": ("架空料金請求詐欺", True, 2004, "h25", "both"),
+    "kanpukin": ("還付金詐欺", True, 2006, "completed", "completed"),
+    "yushi_hoshokin": ("融資保証金詐欺", False, 2004, "h25", "both"),
+    "kinyu_shohin": ("金融商品詐欺", True, 2010, "h25", "both"),
+    "gamble": ("ギャンブル詐欺", True, 2010, "h25", "both"),
+    "kosai_assen": ("交際あっせん詐欺", False, 2010, "h25", "both"),
+    "other": ("その他の特殊詐欺", False, 2010, "h25", "both"),
+    "cash_card_theft": ("キャッシュカード詐欺盗", False, 2018, "eff", "eff"),
+}
+TK_ORDER = {
+    "r07": (
+        *("oreore", "yochokin", "kakuu_ryokin", "kanpukin", "yushi_hoshokin", "kinyu_shohin"),
+        *("gamble", "kosai_assen", "other", "cash_card_theft"),
+    ),
+    "r08": (
+        *("sns_investment", "sns_romance", "nise_keisatsu", "oreore", "yochokin", "kakuu_ryokin"),
+        *("kanpukin", "yushi_hoshokin", "kinyu_shohin", "gamble", "kosai_assen"),
+        *("cash_card_theft", "other"),
+    ),
+}
+# edition -> (scheme, 表題の期間, 月別の表の年, 月数, 年次の表の最後の年)
+TK_EDITIONS = {
+    "2025": ("r07", "令和７年\n１月～１２月", 2025, 12, 2024),
+    "2024_teisei": ("r07", "令和６年\n１月～１２月", 2024, 12, 2023),
+    "2026H1": ("r08", "令和８年１月～６月", 2026, 6, 2025),
+}
+TK_METRICS = ("recognized_cases", "recognized_cases_completed", "damage_yen", "cleared_cases")
+TK_METRICS += ("arrested_persons",)
+TK_DAMAGE_LABEL = {
+    "eff": "実質的な被害総額(単位：円)",
+    "completed": "被害総額（既遂のみ）(単位：円)",
+    "h22": "被害総額（平成22年～実質的な被害総額）(単位：円)",
+    "h25": "被害総額（平成25年～実質的な被害総額）(単位：円)",
+}
+_ZEN = str.maketrans("0123456789", "０１２３４５６７８９")
+
+
+def tk_era(year: int) -> str:
+    era, n = ("令和", year - 2018) if year >= 2019 else ("平成", year - 1988)
+    return f"{era}{'元' if n == 1 else str(n).translate(_ZEN)}年"
+
+
+def tk_missing(series: str, year: int, metric: str) -> bool:
+    """「-」のセル: 検挙件数・検挙人員の集計が認知件数より 1 年遅く始まった手口。"""
+    late = {"kinyu_shohin": 2010, "gamble": 2010, "kosai_assen": 2010, "other": 2010}
+    late |= {"sns_investment": 2023, "sns_romance": 2023, "nise_keisatsu": 2025}
+    return metric in ("cleared_cases", "arrested_persons") and late.get(series) == year
+
+
+def tk_value(scheme: str, series: str, year: int, metric: str) -> int | None:
+    """合成値。総数 = その年にある手口の和。令和 8 年からの整理（r08）では 2025 年のオレオレ詐欺
+    からニセ警察詐欺が分かれ、2023 年からの総数に SNS 型の 2 手口が入る。"""
+    if series == "total":
+        parts = [
+            tk_value(scheme, s, year, metric) for s in TK_ORDER[scheme] if year >= TK_TYPES[s][2]
+        ]
+        return sum(p for p in parts if p is not None)
+    if tk_missing(series, year, metric):
+        return None
+    k, f = list(TK_TYPES).index(series) + 1, year - 2000
+    base = {
+        "recognized_cases": 1000 * k + f,
+        "recognized_cases_completed": 1000 * k + f - 5,
+        "damage_yen": k * 10_000_000 + year * 1000,
+        "cleared_cases": 100 * k + f,
+        "arrested_persons": 10 * k + f,
+    }[metric]
+    if scheme == "r08" and series == "oreore" and year >= 2025:
+        carved = tk_value(scheme, "nise_keisatsu", year, metric)
+        return base - (carved or 0)
+    return base
+
+
+def _tk_metric_rows(cells: dict[str, list[object]], damage_labels: list[tuple[str, int]]) -> Rows:
+    """指標の行。*damage_labels* = [(見出し, 値からの差)]（既遂のみは実質的より 1 円少ない）。"""
+
+    def line(label: str, values: list[object], *, sub: bool = False) -> list[object]:
+        head: list[object] = (
+            [None, None, None, label, None] if sub else [None, label, None, None, None]
+        )
+        return [*head, *values]
+
+    rows: Rows = [
+        line("認知件数", cells["recognized_cases"]),
+        line("うち既遂", cells["recognized_cases_completed"], sub=True),
+    ]
+    for label, delta in damage_labels:
+        rows.append(line(label, [v if delta == 0 else _minus(v, 1) for v in cells["damage_yen"]]))
+    rows += [line("検挙件数", cells["cleared_cases"]), line("検挙人員", cells["arrested_persons"])]
+    return rows
+
+
+def _minus(v: object, n: int) -> object:
+    return v - n if isinstance(v, int) and v > 0 else v  # 月別の表の 0 の月はそのまま
+
+
+def _tk_cell(v: int | None) -> object:
+    return "-" if v is None else v
+
+
+def tokushu_sheets(
+    edition: str = "2025",
+    over: dict[tuple[str, int, str], object] | None = None,
+    annual_over: dict[tuple[str, int, str], object] | None = None,
+) -> dict[str, Rows]:
+    """統計データのシート 1 枚。*over* = {(series, 年, metric): 値} は年次の表と月別の表の合計の
+    両方、*annual_over* は年次の表だけを差し替える。"""
+    scheme, period, block_year, months, last = TK_EDITIONS[edition]
+    over, annual_over = over or {}, annual_over or {}
+
+    def value(series: str, year: int, metric: str, *, annual: bool) -> object:
+        key = (series, year, metric)
+        if annual and key in annual_over:
+            return annual_over[key]
+        return over.get(key, _tk_cell(tk_value(scheme, series, year, metric)))
+
+    def section(header: str, series: str, first: int, annual_kind: str, monthly_kind: str) -> Rows:
+        rows: Rows = [[None, header]]
+        total_label = "実質的な被害総額　（単位：円）"
+        monthly_labels = {
+            "both": [(TK_DAMAGE_LABEL["completed"], 1), (TK_DAMAGE_LABEL["eff"], 0)],
+            "completed": [(TK_DAMAGE_LABEL["completed"], 0)],
+            "eff": [(total_label if series == "total" else TK_DAMAGE_LABEL["eff"], 0)],
+        }[monthly_kind]
+        for year in (block_year, block_year - 1):
+            if year < first:
+                continue
+            rows.append([*[None] * 5, tk_era(year)])
+            names = [f"{m}月".translate(_ZEN) for m in range(1, 13)]
+            rows.append([*[None] * 5, f"合計(１月～{str(months).translate(_ZEN)}月)", *names])
+            cells: dict[str, list[object]] = {}
+            for metric in TK_METRICS:
+                v = value(series, year, metric, annual=False)
+                if months < 12:  # 年の途中までの表（読まれない）
+                    v = 6 if isinstance(v, int) else v
+                tail = [0] * 11 if isinstance(v, int) else ["-"] * 11
+                cells[metric] = [v, v, *tail]
+            rows += _tk_metric_rows(cells, monthly_labels)
+            rows.append([None])
+        groups = [
+            ("平成２０年以前", range(2004, 2009)),
+            ("平成２１～３０年", range(2009, 2019)),
+            ("令和元年以降", range(2019, last + 1)),
+        ]
+        for label, years in groups:
+            ys = [y for y in years if y >= first]
+            if not ys:
+                continue
+            rows.append([None, label, None, None, None, *map(tk_era, ys)])
+            cells = {m: [value(series, y, m, annual=True) for y in ys] for m in TK_METRICS}
+            rows += _tk_metric_rows(cells, [(TK_DAMAGE_LABEL[annual_kind], 0)])
+            rows.append([None])
+        rows.append([None, f"（注）{header}の定義の注。"])
+        rows.append([None])
+        return rows
+
+    rows: Rows = [[None], [None], [None]]
+    rows.append([*[None] * 7, f"特殊詐欺の認知・検挙状況等について（{period}）"])
+    rows.append([None])
+    rows += section("１　特殊詐欺", "total", 2004, "h22", "eff")
+    for i, series in enumerate(TK_ORDER[scheme], start=1):
+        name, keitai, first, annual_kind, monthly_kind = TK_TYPES[series]
+        no = f"２－{i}" if i >= 10 else f"２－{str(i).translate(_ZEN)}"
+        rows += section(
+            f"{no}{'(1)' if keitai else ''}　{name}", series, first, annual_kind, monthly_kind
+        )
+        if keitai:
+            rows.append([None, f"{no}(2)　{name}　形態（文言）別　認知件数"])
+            rows.append([*[None] * 5, tk_era(block_year)])
+            rows.append([None, "その他の名目", None, None, None, 3, 1, 2])
+            rows.append([None, "その他の名目", "わいせつ行為示談金", None, None, None, 1])
+            rows.append([None])
+    rows.append([None, "３　組織的犯罪処罰法違反"])
+    rows.append([*[None] * 5, tk_era(block_year)])
+    rows.append([None, "検挙件数", None, None, None, 9])
+    return {" ": rows}
+
+
+@pytest.fixture
+def tfx() -> SimpleNamespace:
+    """Builders for 特殊詐欺の統計データ."""
+    return SimpleNamespace(
+        TYPES=TK_TYPES,
+        ORDER=TK_ORDER,
+        METRICS=TK_METRICS,
+        value=tk_value,
+        missing=tk_missing,
+        era=tk_era,
+        sheets=tokushu_sheets,
+        xlsx=lambda edition="2025", over=None, annual_over=None: xlsx_bytes(
+            tokushu_sheets(edition, over, annual_over)
+        ),
+    )

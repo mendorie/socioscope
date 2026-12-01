@@ -4,12 +4,24 @@ import pytest
 
 from socioscope_core.core.pipeline import Context, Stage
 from socioscope_core.testing.fakes import FakeFetcher, InMemoryRawStore, InMemoryTableStore
-from theme_crime_japan import eijusha, jinsui, moj, npa, nyukan, sotai, survey, zairyu
+from theme_crime_japan import (
+    eijusha,
+    higai,
+    jinsui,
+    moj,
+    npa,
+    nyukan,
+    sotai,
+    survey,
+    tokushu,
+    zairyu,
+)
 from theme_crime_japan.pipeline import (
     EIJUSHA_TABLE,
     FOREIGN_TABLE,
     FRAUD_MODUS_TABLE,
     HAKUSHO_CHIAN_TABLE,
+    HIGAI_TABLE,
     JINSUI_AGE_TABLE,
     JINSUI_PREF_TABLE,
     JINSUI_TABLE,
@@ -22,9 +34,11 @@ from theme_crime_japan.pipeline import (
     PANEL_TABLE,
     PERCEPTION_TABLE,
     REASONS_TABLE,
+    SNS_TABLE,
     SOTAI_TABLE,
     THEFT_MODUS_TABLE,
     THEME,
+    TOKUSHU_TABLE,
     ZAIRYU_AGE_TABLE,
     ZAIRYU_PREF_TABLE,
     ZAIRYU_STATUS_AGE_TABLE,
@@ -82,6 +96,8 @@ def others() -> list[str]:
     names = [npa.raw_name(e, k) for e in npa.EDITIONS if e != "R07" for k in npa.keys(e)]
     names += [npa.raw_name("R07", k) for k in npa.keys("R07")[2:]]  # 表 45・5・6
     names += [sotai.RAW_NAME, survey.RAW_NAME, eijusha.RAW_NAME]
+    names += [higai.raw_name(e) for e in higai.EDITIONS]  # 表 52
+    names += [e.raw_name for e in tokushu.EDITIONS.values()]
     names += [moj.raw_name(k) for k in moj.tables()]
     names += [nyukan.raw_stem(y) for y in nyukan.years()]  # 拡張子は取得した中身で決まる
     names += [jinsui.raw_name(k) for k in jinsui_keys()]
@@ -1983,3 +1999,276 @@ def test_mart_is_the_same_with_and_without_the_modus_tables(fx: SimpleNamespace)
     assert THEFT_MODUS_TABLE in with_modus.tables.list_tables()
     assert THEFT_MODUS_TABLE not in without.tables.list_tables()
     assert with_modus.tables.read_table(PANEL_TABLE) == without.tables.read_table(PANEL_TABLE)
+
+
+# ---- npa_hanzai_tokei 表 52: 年次別 財物被害額及び被害回復額 ------------------------------------
+
+
+def higai_ctx(fx: SimpleNamespace, hfx: SimpleNamespace, **payloads: bytes | None) -> Context:
+    """表 52 の 3 年版と、照合先の表 3（同じ 3 年版、D-a 詐欺のシートつき）。*payloads* で年版の
+    表 52 を差し替える（None = 配信しない）。"""
+    responses: dict[str, bytes] = {}
+    for edition in higai.EDITIONS:
+        years = hfx.YEARS[edition]
+        responses[npa.url(edition, "offenses")] = fx.xlsx_bytes(fx.offense_sheets_with_fraud(years))
+        payload = payloads.get(edition, hfx.xlsx(edition))
+        if payload is not None:
+            responses[higai.url(edition)] = payload
+    return Context(
+        fetcher=FakeFetcher(responses),
+        raw=InMemoryRawStore(),
+        tables=InMemoryTableStore(),
+        sources=frozenset({npa.SOURCE}),
+    )
+
+
+def test_fetch_stores_the_property_damage_tables_once_with_licence(
+    fx: SimpleNamespace, hfx: SimpleNamespace
+) -> None:
+    ctx = higai_ctx(fx, hfx)
+
+    result = PIPELINE.run(Stage.FETCH, ctx)
+    again = PIPELINE.run(Stage.FETCH, ctx)
+
+    for name in ("R07_052.xlsx", "R05_052.xlsx", "R02_052.xlsx"):
+        assert f"crime-japan/npa_hanzai_tokei/{name}" in result.written
+    assert again.written == ()
+    assert ctx.fetcher.requested.count(higai.url("R05")) == 1  # type: ignore[attr-defined]
+    (record,) = [r for r in ctx.raw.records() if r.name == "R05_052.xlsx"]
+    assert record.url == "https://www.npa.go.jp/toukei/soubunkan/R05/excel/R05_052.xlsx"
+    assert record.license == "PDL1.0（出典：警察庁ウェブサイト）"
+    assert any("R02_052.xlsx" in n and "already in raw" in n for n in again.notes)
+
+
+def test_fetch_does_not_store_a_property_damage_payload_that_is_not_xlsx(
+    fx: SimpleNamespace, hfx: SimpleNamespace
+) -> None:
+    ctx = higai_ctx(fx, hfx, R05=b"<html>Access Denied</html>")
+
+    result = PIPELINE.run(Stage.FETCH, ctx)
+
+    assert "R05_052.xlsx: non-xlsx payload" in result.skipped
+    assert "R05_052.xlsx" not in [r.name for r in ctx.raw.records()]
+
+
+def test_stage_writes_the_property_damage_table_of_three_editions(
+    fx: SimpleNamespace, hfx: SimpleNamespace
+) -> None:
+    ctx = higai_ctx(fx, hfx)
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert HIGAI_TABLE == "staged/npa/hanzai_tokei_property_damage"
+    assert HIGAI_TABLE in result.written
+    rows = ctx.tables.read_table(HIGAI_TABLE)
+    assert len(rows) == 3 * 140 and tuple(rows[0]) == higai.COLUMNS
+    assert sorted({r["year"] for r in rows}) == list(range(2016, 2026))
+    assert {r["edition"] for r in rows} == {"R07", "R05", "R02"}
+    # 重複年は年版ごとの行を両方持つ
+    assert len([r for r in rows if r["year"] == 2021 and r["crime_label"] == "詐欺"]) == 8
+
+
+def test_stage_does_not_write_the_property_damage_table_without_all_editions(
+    fx: SimpleNamespace, hfx: SimpleNamespace
+) -> None:
+    ctx = higai_ctx(fx, hfx, R02=None)
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert "R02_052.xlsx: raw missing (run fetch)" in result.skipped
+    assert HIGAI_TABLE not in ctx.tables.list_tables()
+
+
+def test_stage_does_not_write_the_property_damage_table_when_editions_disagree(
+    fx: SimpleNamespace, hfx: SimpleNamespace
+) -> None:
+    # 重複年 2021 年の横領の被害額が年版で違う（総数も合わせてあるので年版の中の検算は通る）
+    d, t = hfx.cells("横領", 2021)[0], hfx.cells("総数", 2021)[0]
+    over = {("横領", 2021, 0): d + 1000, ("総数", 2021, 0): t + 1000}
+    ctx = higai_ctx(fx, hfx, R05=hfx.xlsx("R05", over))
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    (reason,) = [s for s in result.skipped if s.startswith(f"{HIGAI_TABLE}: check failed")]
+    assert "横領 2021 damage_thousand_yen" in reason
+    assert HIGAI_TABLE not in ctx.tables.list_tables()
+
+
+def test_stage_does_not_write_the_property_damage_table_when_the_cases_do_not_match(
+    fx: SimpleNamespace, hfx: SimpleNamespace
+) -> None:
+    # 詐欺の 1 件当たりの被害額が、表 3 の D-a 詐欺の認知件数で割った値でない
+    payload = hfx.xlsx("R07", None, {("詐欺", 2024): 123.0})
+    ctx = higai_ctx(fx, hfx, R07=payload)
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    (reason,) = [s for s in result.skipped if s.startswith(f"{HIGAI_TABLE}: check failed")]
+    assert "詐欺 2024" in reason
+    assert HIGAI_TABLE not in ctx.tables.list_tables()
+
+
+def test_stage_skips_a_property_damage_table_whose_layout_is_not_recognised(
+    fx: SimpleNamespace, hfx: SimpleNamespace
+) -> None:
+    ctx = higai_ctx(fx, hfx, R05=hfx.xlsx("R02"))  # 別の年版の年
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert any(s.startswith("R05_052.xlsx: layout not recognised") for s in result.skipped)
+    assert HIGAI_TABLE not in ctx.tables.list_tables()
+
+
+# ---- npa_tokushu_sagi: 特殊詐欺の認知・検挙状況等（統計データ）----------------------------------
+
+
+def tokushu_ctx(tfx: SimpleNamespace, **payloads: bytes | None) -> Context:
+    """統計データの 3 つの資料。*payloads* = {年版: bytes か None（配信しない）} で差し替える。"""
+    responses: dict[str, bytes] = {}
+    for code, e in tokushu.EDITIONS.items():
+        payload = payloads.get(f"e{code}", tfx.xlsx(code))
+        if payload is not None:
+            responses[e.url] = payload
+    return Context(
+        fetcher=FakeFetcher(responses),
+        raw=InMemoryRawStore(),
+        tables=InMemoryTableStore(),
+        sources=frozenset({tokushu.SOURCE}),
+    )
+
+
+def test_fetch_stores_the_special_fraud_workbooks_once_with_licence(tfx: SimpleNamespace) -> None:
+    ctx = tokushu_ctx(tfx)
+
+    result = PIPELINE.run(Stage.FETCH, ctx)
+    again = PIPELINE.run(Stage.FETCH, ctx)
+
+    assert result.written == (
+        "crime-japan/npa_tokushu_sagi/tokushu_sagi_2025.xlsx",
+        "crime-japan/npa_tokushu_sagi/tokushu_sagi_2024_teisei.xlsx",
+        "crime-japan/npa_tokushu_sagi/tokushu_sagi_2026H1.xlsx",
+    )
+    assert result.skipped == () and again.written == ()
+    assert len(ctx.fetcher.requested) == 3  # type: ignore[attr-defined]
+    records = ctx.raw.records()
+    assert {r.license for r in records} == {"PDL1.0（出典：警察庁ウェブサイト）"}
+    assert records[0].url == tokushu.EDITIONS["2025"].url
+    assert any("already in raw" in n for n in again.notes)
+
+
+def test_fetch_does_not_store_a_special_fraud_payload_that_is_not_xlsx(
+    tfx: SimpleNamespace,
+) -> None:
+    ctx = tokushu_ctx(tfx, e2025=b"<html>Access Denied</html>")
+
+    result = PIPELINE.run(Stage.FETCH, ctx)
+
+    assert result.skipped == ("tokushu_sagi_2025.xlsx: non-xlsx payload",)
+    assert len(ctx.raw.records()) == 2
+
+
+def test_stage_writes_the_special_fraud_and_sns_tables(tfx: SimpleNamespace) -> None:
+    ctx = tokushu_ctx(tfx)
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert (TOKUSHU_TABLE, SNS_TABLE) == ("staged/npa/tokushu_sagi", "staged/npa/sns_sagi")
+    assert result.written == (TOKUSHU_TABLE, SNS_TABLE) and result.skipped == ()
+    rows = ctx.tables.read_table(TOKUSHU_TABLE)
+    assert tuple(rows[0]) == tokushu.COLUMNS
+    assert {(r["scheme"], r["edition"]) for r in rows} == {("r07", "2025")}
+    assert {r["series"] for r in rows} == {"total", *tfx.ORDER["r07"]}
+    assert (min(r["year"] for r in rows), max(r["year"] for r in rows)) == (2004, 2025)  # type: ignore[type-var]
+    sns = ctx.tables.read_table(SNS_TABLE)
+    assert len(sns) == 30 and {r["series"] for r in sns} == {"sns_investment", "sns_romance"}
+    assert {(r["scheme"], r["edition"]) for r in sns} == {("r08", "2026H1")}
+
+
+def test_stage_does_not_write_special_fraud_without_the_previous_edition(
+    tfx: SimpleNamespace,
+) -> None:
+    ctx = tokushu_ctx(tfx, e2024_teisei=None)
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == ()
+    assert result.skipped == ("tokushu_sagi_2024_teisei.xlsx: raw missing (run fetch)",)
+    assert ctx.tables.list_tables() == []
+
+
+def test_stage_does_not_write_special_fraud_when_a_past_year_was_revised(
+    tfx: SimpleNamespace,
+) -> None:
+    v = tfx.value("r07", "oreore", 2015, "recognized_cases")
+    t = tfx.value("r07", "total", 2015, "recognized_cases")
+    over = {("oreore", 2015, "recognized_cases"): v + 1, ("total", 2015, "recognized_cases"): t + 1}
+    ctx = tokushu_ctx(tfx, e2024_teisei=tfx.xlsx("2024_teisei", over))
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    (reason,) = result.skipped
+    assert reason.startswith(f"{TOKUSHU_TABLE}: check failed, not written")
+    assert "oreore 2015 recognized_cases" in reason
+    assert ctx.tables.list_tables() == []
+
+
+def test_stage_writes_special_fraud_but_not_sns_when_the_schemes_do_not_reconcile(
+    tfx: SimpleNamespace,
+) -> None:
+    v = tfx.value("r08", "yochokin", 2024, "recognized_cases")
+    t = tfx.value("r08", "total", 2024, "recognized_cases")
+    over = {
+        ("yochokin", 2024, "recognized_cases"): v + 1,
+        ("total", 2024, "recognized_cases"): t + 1,
+    }
+    ctx = tokushu_ctx(tfx, e2026H1=tfx.xlsx("2026H1", over))
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == (TOKUSHU_TABLE,)
+    (reason,) = result.skipped
+    assert reason.startswith(f"{SNS_TABLE}: check failed, not written")
+    assert SNS_TABLE not in ctx.tables.list_tables()
+
+
+def test_stage_skips_a_special_fraud_workbook_whose_layout_is_not_recognised(
+    tfx: SimpleNamespace,
+) -> None:
+    ctx = tokushu_ctx(tfx, e2026H1=tfx.xlsx("2025"))  # 表題の期間が違う
+    PIPELINE.run(Stage.FETCH, ctx)
+
+    result = PIPELINE.run(Stage.STAGE, ctx)
+
+    assert result.written == (TOKUSHU_TABLE,)
+    (reason,) = result.skipped
+    assert reason.startswith("tokushu_sagi_2026H1.xlsx: layout not recognised")
+
+
+def test_mart_does_not_read_the_fraud_tables(
+    fx: SimpleNamespace, hfx: SimpleNamespace, tfx: SimpleNamespace
+) -> None:
+    ctx = higai_ctx(fx, hfx)
+    extra = tokushu_ctx(tfx)
+    ctx.fetcher.responses.update(extra.fetcher.responses)  # type: ignore[attr-defined]
+    ctx = Context(fetcher=ctx.fetcher, raw=ctx.raw, tables=ctx.tables)
+    for stage in (Stage.FETCH, Stage.STAGE):
+        PIPELINE.run(stage, ctx)
+    assert {HIGAI_TABLE, TOKUSHU_TABLE, SNS_TABLE} <= set(ctx.tables.list_tables())
+    PIPELINE.run(Stage.MART, ctx)
+    before = ctx.tables.read_table(PANEL_TABLE)
+    for table in (HIGAI_TABLE, TOKUSHU_TABLE, SNS_TABLE):
+        ctx.tables.write_table(table, [{"iso3": "changed"}])
+
+    PIPELINE.run(Stage.MART, ctx)
+
+    assert ctx.tables.read_table(PANEL_TABLE) == before
+    assert not [r for r in before if r["source"] == tokushu.SOURCE]
