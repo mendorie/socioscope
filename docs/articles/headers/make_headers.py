@@ -1509,6 +1509,432 @@ def chiikawa() -> Path:
     return out
 
 
+# ---- crime-japan（2026-11-29、5 本） ---------------------------------------------------
+# 数値は theme_crime_japan.analysis の読み込み・計算の関数から得る（手で打ち込まない）。
+# 期待値と合わなければ assert で止まる。
+
+DATA = ROOT / "data"
+CRIME_SERIES = "日本の治安は悪化しているか"
+
+
+def _minus(s: str) -> str:
+    return s.replace("-", "−")
+
+
+def _crime_badge(bg: plt.Axes, part: int) -> None:
+    t = bg.text(66, 634, CRIME_SERIES, fontsize=13, color=MUTED, va="center", ha="left")
+    bg.annotate(
+        f"part {part}",
+        xy=(1, 0.5),
+        xycoords=t,
+        xytext=(12, 0),
+        textcoords="offset points",
+        fontsize=14,
+        fontweight="bold",
+        color=ORANGE,
+        va="center",
+        ha="left",
+    )
+
+
+def _crime_note(bg: plt.Axes, text: str, *, y: float = 52) -> None:
+    bg.text(66, y, text, fontsize=11, color=MUTED, va="center", ha="left", linespacing=1.5)
+
+
+def _crime_source(bg: plt.Axes, text: str) -> None:
+    bg.text(W - 40, 18, f"出典: {text} / socioscope", fontsize=9, color=MUTED, ha="right")
+
+
+def _crime_save(fig: plt.Figure, name: str) -> Path:
+    out = OUT / name
+    fig.savefig(out, dpi=DPI, facecolor=PAPER)
+    plt.close(fig)
+    return out
+
+
+def _crime_rate() -> dict[int, float]:
+    """人口 10 万人当たりの刑法犯認知件数（全国、1946–2025 年。R1 と同じ系列）。"""
+    from theme_crime_japan.analysis import a20261129_r1_trend as r1
+
+    panel, _offenses = r1.load(DATA)
+    rec, _src = r1.national_recognized(panel)
+    return r1.per_100k(rec["penal_code"], r1.population_total(panel))
+
+
+def crime_japan_part1() -> Path:
+    from theme_crime_japan.analysis import a20261129_r1_trend as r1
+
+    rate = _crime_rate()
+    assert (min(rate), max(rate)) == (1946, 2025), (min(rate), max(rate))
+    marks = {2002: 2238.5, 2021: 452.7, 2025: 629.5}
+    for y, want in marks.items():
+        assert round(rate[y], 1) == want, (y, rate[y])
+    vs2002 = rate[2025] / rate[2002]
+    vs2021 = rate[2025] / rate[2021] - 1
+    assert f"{vs2002:.2f}" == "0.28", vs2002
+    assert f"{vs2021:+.1%}" == "+39.1%", vs2021
+
+    fig, bg = canvas()
+    _crime_badge(bg, 1)
+    title_block(
+        bg, "刑法犯は増えたのか、減ったのか", "どちらも数字どおり。答えは、比べる年で変わる"
+    )
+    ax = fig.add_axes([0.07, 0.11, 0.86, 0.51])
+    for seg in r1.segments(list(rate)):
+        ax.plot(seg, [rate[y] for y in seg], color=BLUE, lw=4.5, solid_capstyle="round")
+    ax.scatter(list(marks), [rate[y] for y in marks], color=ORANGE, s=110, zorder=5)
+    for y, (dx, dy, ha) in {
+        2002: (0, 14, "center"),
+        2021: (-12, -24, "right"),
+        2025: (14, 4, "left"),
+    }.items():
+        ax.annotate(
+            f"{y} 年  {rate[y]:,.1f}",
+            (y, rate[y]),
+            xytext=(dx, dy),
+            textcoords="offset points",
+            fontsize=15,
+            fontweight="bold",
+            color=INK,
+            ha=ha,
+        )
+    ax.set_xlim(1944, 2037)
+    ax.set_ylim(0, 2750)
+    ax.set_xticks([1946, 1960, 1980, 2002, 2025])
+    ax.set_yticks([])
+    _bare(ax)
+    tag(bg, 92, 470, f"2002 年と比べると {vs2002:.2f} 倍", BLUE)
+    tag(bg, 400, 470, f"2021 年と比べると {vs2021:+.1%}", ORANGE)
+    bg.text(712, 470, "人口 10 万人当たりの刑法犯認知件数", fontsize=14, color=MUTED, va="center")
+    _crime_source(bg, "警察庁「犯罪統計書」、法務省「犯罪白書」、総務省統計局「人口推計」を加工")
+    return _crime_save(fig, "2026-11-29-note-crime-japan-part1-are-crimes-increasing.png")
+
+
+def crime_japan_part2() -> Path:
+    from theme_crime_japan.analysis import a20261129_r5_perception as r5
+
+    _panel, survey, _reasons = r5.load(DATA)
+    pts = r5.perception_points(survey, "cao_interview", _crime_rate())
+    want = {
+        2004: (86.6, "+51.6%"),
+        2006: (84.3, "+25.1%"),
+        2012: (81.1, "−45.3%"),
+        2017: (60.8, "−51.1%"),
+    }
+    assert [p.survey_year for p in pts] == list(want), [p.survey_year for p in pts]
+    for p in pts:
+        got = (round(p.worse_total, 1), _minus(f"{p.change:+.1%}"))
+        assert got == want[p.survey_year], (p.survey_year, got)
+
+    fig, bg = canvas()
+    _crime_badge(bg, 2)
+    title_block(
+        bg,
+        "件数が約半分になった後も「悪くなった」",
+        "件数が 10 年で約半分になった後の調査でも、6〜8 割が「悪くなった」と回答",
+    )
+    ax = fig.add_axes([0.07, 0.235, 0.62, 0.385])
+    idx = np.arange(len(pts))
+    ax.bar(idx, [p.worse_total for p in pts], color=BLUE, width=0.62)
+    for i, p in zip(idx, pts, strict=True):
+        ax.text(
+            i,
+            p.worse_total + 3,
+            f"{p.worse_total:.1f}%",
+            ha="center",
+            fontsize=17,
+            fontweight="bold",
+            color=INK,
+        )
+        ax.text(
+            i,
+            -0.19,
+            _minus(f"{p.change:+.1%}"),
+            transform=ax.get_xaxis_transform(),
+            fontsize=19,
+            fontweight="bold",
+            color=ORANGE,
+            ha="center",
+            va="center",
+            clip_on=False,
+        )
+    ax.set_ylim(0, 108)
+    ax.set_xlim(-0.6, len(pts) - 0.4)
+    ax.set_xticks(idx)
+    ax.set_xticklabels([f"{p.survey_year} 年の調査" for p in pts], fontsize=13, color=MUTED)
+    ax.set_yticks([])
+    _bare(ax)
+    tag(bg, 92, 470, "「悪くなった」と答えた割合（内閣府の調査）", BLUE)
+    tag(bg, 600, 470, "その前 10 年間の件数の変化", ORANGE)
+    bg.text(
+        900,
+        108,
+        "← 調査の前年までの 10 年間の、\n     人口当たり認知件数の変化",
+        fontsize=12,
+        color=MUTED,
+        va="center",
+        linespacing=1.5,
+    )
+    _crime_note(
+        bg,
+        "2012 年から「どちらともいえない」の選択肢がなく、2017 年から対象が 18 歳以上\n"
+        "警察庁の別の調査（2021〜2025 年）では、「悪くなった」も、ここ数年の件数も増えている",
+        y=58,
+    )
+    _crime_source(bg, "内閣府「治安に関する世論調査」、警察庁「犯罪統計書」ほかを加工")
+    return _crime_save(fig, "2026-11-29-note-crime-japan-part2-perception-and-counts.png")
+
+
+def crime_japan_part3() -> Path:
+    from theme_crime_japan.analysis import a20261129_r2_foreign as r2
+
+    panel, _staged = r2.load(DATA)
+    years = r2.H3_YEARS
+    base, end = r2.BASE_YEAR, r2.END_YEAR
+    assert (base, end) == (2012, 2025), (base, end)
+    res = r2.annual(
+        panel,
+        category="all",
+        group="foreign_resident",
+        metric="population",
+        source=r2.ZAIRYU,
+        years=years,
+    )
+    arr = r2.add(
+        *(
+            r2.annual(
+                panel,
+                category="penal_code",
+                group=g,
+                metric="arrested_persons",
+                source=r2.NPA,
+                years=years,
+            )
+            for g in ("foreign_rainichi", "foreign_other")
+        ),
+        years,
+    )
+    assert (res[base], res[end]) == (2_033_656, 4_125_395), (res[base], res[end])
+    assert (arr[base], arr[end]) == (10_419, 11_354), (arr[base], arr[end])
+    r_res, r_arr = res[end] / res[base], arr[end] / arr[base]
+    assert (f"{r_res:.2f}", f"{r_arr:.2f}") == ("2.03", "1.09"), (r_res, r_arr)
+
+    fig, bg = canvas()
+    _crime_badge(bg, 3)
+    title_block(
+        bg,
+        "在留外国人は 2 倍。検挙人員は？",
+        f"{base} → {end} 年。人数当たりの値が下がったのは 2022 年までで、その後はほぼ同じ水準",
+    )
+    ax = fig.add_axes([0.07, 0.14, 0.78, 0.47])
+    ax.axhline(1, color=MUTED, lw=1)
+    ax.text(base - 0.5, 1, "1", fontsize=11, color=MUTED, ha="right", va="center")
+    for s, color, r in ((res, BLUE, r_res), (arr, ORANGE, r_arr)):
+        ax.plot(years, [s[y] / s[base] for y in years], color=color, lw=5, solid_capstyle="round")
+        ax.scatter([end], [r], color=color, s=90, zorder=5)
+        ax.annotate(
+            f"{r:.2f} 倍",
+            (end, r),
+            xytext=(16, 0),
+            textcoords="offset points",
+            fontsize=24,
+            fontweight="bold",
+            color=color,
+            va="center",
+        )
+    ax.set_xlim(base - 0.4, end + 0.4)
+    ax.set_ylim(0.4, 2.2)
+    ax.set_xticks([2012, 2016, 2020, 2025])
+    ax.set_yticks([])
+    _bare(ax)
+    tag(bg, 92, 470, "在留外国人数", BLUE)
+    tag(bg, 262, 470, "外国人の刑法犯検挙人員", ORANGE)
+    bg.text(540, 470, f"{base} 年を 1 とした指数", fontsize=14, color=MUTED, va="center")
+    _crime_note(
+        bg,
+        "検挙人員には、在留外国人数に入らない短期滞在者などを含む。"
+        "警察が検挙した人数で、犯罪をした人の数ではない",
+    )
+    _crime_source(bg, "警察庁「犯罪統計書」、出入国在留管理庁「在留外国人統計」を加工")
+    return _crime_save(fig, "2026-11-29-note-crime-japan-part3-foreign-residents-and-arrests.png")
+
+
+def crime_japan_part4() -> Path:
+    from theme_crime_japan import standardize as st
+    from theme_crime_japan.analysis import a20261129_r3_standardized as r3
+
+    assert r3.END_YEAR == 2025, r3.END_YEAR
+    y = r3.build_years(r3.load(DATA))[r3.END_YEAR]
+    m = r3.compute(y, y.num_main)
+    # 画像には出さないが、縮小率の元になる 2 つの比が report の値であることを確かめる
+    assert (round(m.u, 3), round(m.sir, 3)) == (1.534, 1.136), (m.u, m.sir)
+    assert round(m.reduction, 10) == round(1 - m.sir / m.u, 10), m.reduction
+    assert f"{m.reduction:.1%}" == "26.0%", m.reduction
+
+    def share_20_39(cells: dict[tuple[str, str], float]) -> float:
+        """14 歳以上（R3 の 14 セルの和）に占める 20〜39 歳の割合。"""
+        young = sum(v for (age, _sex), v in cells.items() if age in ("20-24", "25-29", "30-39"))
+        return young / sum(cells.values())
+
+    assert len(y.res) == len(y.pop) == 14, (len(y.res), len(y.pop))
+    s_res, s_pop = share_20_39(y.res), share_20_39(y.pop)
+    assert (f"{s_res:.1%}", f"{s_pop:.1%}") == ("61.9%", "23.3%"), (s_res, s_pop)
+    assert round(s_res * 10) == 6, s_res  # タイトルの「6 割」
+    assert m.sir > 1 and st.level_label(m.sir) == "同程度", m.sir  # 箱の下の文
+
+    fig, bg = canvas()
+    _crime_badge(bg, 4)
+    title_block(
+        bg,
+        "在留外国人の 6 割は 20〜30 代",
+        "人口当たりの刑法犯検挙人員を、年齢と男女を揃えて日本人と比べる（2025 年）",
+    )
+    tag(bg, 92, 470, "14 歳以上に占める 20〜39 歳の割合", BLUE)
+    ax = fig.add_axes([0.20, 0.17, 0.36, 0.44])
+    for label, v, color, yp in (("在留外国人", s_res, ORANGE, 1), ("日本の総人口", s_pop, BLUE, 0)):
+        ax.barh(yp, v * 100, color=color, height=0.5)
+        ax.text(-2, yp, label, fontsize=17, fontweight="bold", color=INK, va="center", ha="right")
+        ax.text(v * 100 + 2, yp, f"{v:.1%}", fontsize=26, fontweight="bold", color=INK, va="center")
+    ax.set_xlim(0, 85)
+    ax.set_ylim(-0.6, 1.6)
+    ax.set_xticks([])
+    ax.set_yticks([])
+    _bare(ax)
+
+    x0 = 750
+    bg.add_patch(
+        FancyBboxPatch(
+            (x0, 250), 485, 170, boxstyle="round,pad=0,rounding_size=14", fc="white", ec="none"
+        )
+    )
+    bg.text(
+        x0 + 26,
+        380,
+        "年齢と男女を揃えると、比は",
+        fontsize=15,
+        fontweight="bold",
+        color=ORANGE,
+        va="center",
+    )
+    bg.text(
+        x0 + 26,
+        310,
+        f"{m.reduction:.1%} 小さくなった",
+        fontsize=30,
+        fontweight="bold",
+        color=ORANGE,
+        va="center",
+    )
+    bg.text(
+        x0,
+        205,
+        "1 は上回った。事前に決めた区分では「同程度」",
+        fontsize=16,
+        fontweight="bold",
+        color=INK,
+        va="center",
+    )
+    _crime_note(
+        bg,
+        "揃えたのは年齢と男女だけ。就業・所得・居住地などは揃えていない。"
+        "検挙人員は取締りでも動き、犯罪をした人の数ではない",
+    )
+    _crime_source(
+        bg,
+        "警察庁「犯罪統計書」、総務省統計局「人口推計」、出入国在留管理庁「在留外国人統計」を加工",
+    )
+    return _crime_save(fig, "2026-11-29-note-crime-japan-part4-age-and-sex-adjusted-comparison.png")
+
+
+def crime_japan_part5() -> Path:
+    from theme_crime_japan.analysis import a20261129_note_figures as nf
+    from theme_crime_japan.analysis import a20261129_r4_prefecture as r4
+
+    assert (r4.BASE_YEAR, r4.END_YEAR) == (2012, 2025), (r4.BASE_YEAR, r4.END_YEAR)
+    d = r4.load(DATA)
+    df, _unknown = r4.build_frame(d["panel"], d["jinsui"], d["zairyu"])
+    c = nf.prefecture_changes(df, r4.BASE_YEAR, r4.END_YEAR, r4.UNITS)
+    assert len(c.units) == 47, len(c.units)
+    # 注記「縦軸は 47 県すべてで負。2012 年に件数率が高い県ほど下げ幅が大きい」の確認
+    assert bool((c.dy < 0).all()), c.dy.max()
+    r_level = float(np.corrcoef(c.y0, c.dy)[0, 1])
+    assert round(r_level, 3) == -0.908, r_level
+    main = float(r4.fit_spec(df, r4.Spec("主仕様", "y_penal_code")).coef[0])
+    trend = float(r4.fit_spec(df, r4.Spec("trend", "y_penal_code", unit_trends=True)).coef[0])
+    assert (round(main, 1), round(trend, 1)) == (-129.0, 227.3), (main, trend)
+
+    fig, bg = canvas()
+    _crime_badge(bg, 5)
+    title_block(
+        bg,
+        "外国人比率が上がった県ほど、認知件数率は上がったのか",
+        "47 都道府県で確かめると、計算方法しだいで関連は正にも負にもなった",
+        size=32,
+    )
+    ax = fig.add_axes([0.105, 0.215, 0.40, 0.395])
+    ax.axhline(0, color=MUTED, lw=1)
+    ax.scatter(c.dx, c.dy, s=110, color=BLUE, alpha=0.55, lw=0)
+    ax.set_xlim(0, float(c.dx.max()) * 1.08)
+    ax.set_xlabel(
+        "2012 → 2025 年の外国人比率の変化（ポイント）", fontsize=12, color=MUTED, labelpad=8
+    )
+    ax.set_ylabel(
+        "刑法犯認知件数率の変化\n（人口 10 万人当たり）", fontsize=12, color=MUTED, labelpad=8
+    )
+    ax.set_yticks([0, -200, -400, -600, -800])
+    ax.set_yticklabels(["0", "−200", "−400", "−600", "−800"])
+    _bare(ax)
+    bg.text(150, 440, "1 点 = 1 都道府県", fontsize=12, color=MUTED, va="center")
+
+    x0 = 760
+    for yv, label, v, color in (
+        (432, "事前に決めた計算", main, BLUE),
+        (300, "県ごとの傾向を除く計算", trend, ORANGE),
+    ):
+        bg.add_patch(
+            FancyBboxPatch(
+                (x0, yv - 78),
+                420,
+                112,
+                boxstyle="round,pad=0,rounding_size=14",
+                fc="white",
+                ec="none",
+            )
+        )
+        bg.text(x0 + 26, yv, label, fontsize=15, fontweight="bold", color=color, va="center")
+        bg.text(
+            x0 + 26,
+            yv - 44,
+            _minus(f"{v:+.1f}"),
+            fontsize=38,
+            fontweight="bold",
+            color=color,
+            va="center",
+        )
+    bg.text(
+        x0, 180, "どちら向きとも言えない", fontsize=24, fontweight="bold", color=INK, va="center"
+    )
+    bg.text(
+        x0,
+        140,
+        "外国人比率 1 ポイント当たりの件数（人口 10 万人当たり）",
+        fontsize=11,
+        color=MUTED,
+        va="center",
+    )
+    _crime_note(
+        bg,
+        "縦軸は 47 県すべてで負。2012 年に件数率が高い県ほど下げ幅が大きく、その分が傾きに混ざる\n"
+        "どちらの値も、外国人の住民が増えると事件が増える・減ることを示さない",
+        y=58,
+    )
+    _crime_source(
+        bg,
+        "警察庁「犯罪統計書」、総務省統計局「人口推計」、出入国在留管理庁「在留外国人統計」を加工",
+    )
+    return _crime_save(fig, "2026-11-29-note-crime-japan-part5-prefectures-and-conclusions.png")
+
+
 if __name__ == "__main__":
     for p in (
         growth_fertility(),
@@ -1526,5 +1952,10 @@ if __name__ == "__main__":
         parliament_size_extra(),
         parliament_size_extra2(),
         chiikawa(),
+        crime_japan_part1(),
+        crime_japan_part2(),
+        crime_japan_part3(),
+        crime_japan_part4(),
+        crime_japan_part5(),
     ):
         print(p)
