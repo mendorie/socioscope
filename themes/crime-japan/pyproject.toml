@@ -1,0 +1,25 @@
+[project]
+name = "theme-crime-japan"
+version = "0.1.0"
+description = "Theme: is public safety in Japan getting worse? (crime trends, foreign residents and arrests, public perception)"
+requires-python = ">=3.13"
+dependencies = [
+  "socioscope-core",
+  "pydantic>=2.9",
+  "polars>=1.0",
+  "pyarrow>=17",
+  "openpyxl>=3.1",
+  "xlrd>=2.0",
+  "matplotlib>=3.9",
+  "numpy>=2.0",
+]
+
+[project.entry-points."socioscope.themes"]
+crime-japan = "theme_crime_japan.wiring:PIPELINE"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/theme_crime_japan"]
