@@ -91,6 +91,19 @@ def mart(ctx: Context) -> StageResult:
             if NDL_STAGE2_QUERIES_TABLE in tables:
                 # 第 2 段の 4 語: api_hits / hits だけ（NDC の内訳と分母の行は足さない）。
                 rows += ndl.panel_rows(ctx.tables.read_table(NDL_STAGE2_QUERIES_TABLE), [], [])
+            if NDL_STAGE3_QUERIES_TABLE in tables:
+                # 第 3 段の語: api_hits / hits と NDC の綱別（分母の行は足さない）。第 1 段の比較語
+                # でもある語は、第 1 段の行が同じキー・同じ値で既にあるので足さない。
+                hits3 = (
+                    ctx.tables.read_table(NDL_STAGE3_HITS_TABLE)
+                    if NDL_STAGE3_HITS_TABLE in tables
+                    else []
+                )
+                rows += ndl.panel_rows(
+                    _not_in_stage1(ctx.tables.read_table(NDL_STAGE3_QUERIES_TABLE)),
+                    _not_in_stage1(hits3),
+                    [],
+                )
         else:
             skipped.append(f"{ndl.SOURCE}: staged tables missing (run stage)")
     if ctx.wants(trends.SOURCE):
@@ -124,11 +137,18 @@ NDL_TOTALS_TABLE = "staged/ndl/totals"  # 資料群 × 年の総数（分母）
 NDL_STAGE2_HITS_TABLE = "staged/ndl/stage2_title_hits"  # 図書の 4 語。列は title_hits と同じ
 NDL_STAGE2_QUERIES_TABLE = "staged/ndl/stage2_queries"  # 図書の 4 語 × 年。列は queries と同じ
 NDL_DETAILS_TABLE = "staged/ndl/record_details"  # 書誌 × 検索: 雑誌名・NDLC・刊行月・出版者
+# 第 3 段（design「第 3 段: 前後の語の探索」）。図書の 12 語。record_details には入れない。
+NDL_STAGE3_HITS_TABLE = "staged/ndl/stage3_title_hits"  # 列は title_hits と同じ
+NDL_STAGE3_QUERIES_TABLE = "staged/ndl/stage3_queries"  # 列は queries と同じ
 _NDL_MAX_FAILURES = 3
 
 
 class _StopSourceError(Exception):
     pass
+
+
+def _not_in_stage1(rows: list[dict[str, object]]) -> list[dict[str, object]]:
+    return [r for r in rows if r["term"] not in ndl.TERMS]
 
 
 def _ndl_get(
@@ -177,6 +197,10 @@ def _fetch_ndl(ctx: Context, written: list[str], skipped: list[str]) -> None:
         for year in ndl.YEARS:
             for term in ndl.STAGE2_TERMS:
                 _fetch_ndl_term_year(ctx, written, skipped, failures, ndl.STAGE2_CORPUS, term, year)
+        # 第 3 段の 12 語（図書だけ。第 1 段の比較語でもある 2 語は raw にあるので取り直さない）。
+        for year in ndl.YEARS:
+            for term in ndl.STAGE3_TERMS:
+                _fetch_ndl_term_year(ctx, written, skipped, failures, ndl.STAGE3_CORPUS, term, year)
     except _StopSourceError:
         return
 
@@ -281,6 +305,17 @@ def _stage_ndl(ctx: Context, written: list[str], skipped: list[str]) -> None:
             if stage2:
                 hits2.extend(counted[0])
                 queries2.append(counted[1])
+    # 第 3 段: 12 語の表だけ（書誌の追加項目は読まない）。
+    hits3: list[dict[str, object]] = []
+    queries3: list[dict[str, object]] = []
+    for term in ndl.STAGE3_TERMS:
+        for year in ndl.YEARS:
+            # 第 1 段の比較語でもある語の欠け・照合の失敗は、最初の loop が skipped に書いている。
+            said = [] if term in ndl.TERMS else skipped
+            counted = _ndl_term_year(ctx, said, ndl.STAGE3_CORPUS, term, year)
+            if counted is not None:
+                hits3.extend(counted[0])
+                queries3.append(counted[1])
     for table, rows in (
         (NDL_HITS_TABLE, hits),
         (NDL_QUERIES_TABLE, queries),
@@ -288,6 +323,8 @@ def _stage_ndl(ctx: Context, written: list[str], skipped: list[str]) -> None:
         (NDL_STAGE2_HITS_TABLE, hits2),
         (NDL_STAGE2_QUERIES_TABLE, queries2),
         (NDL_DETAILS_TABLE, details),
+        (NDL_STAGE3_HITS_TABLE, hits3),
+        (NDL_STAGE3_QUERIES_TABLE, queries3),
     ):
         if rows:
             ctx.tables.write_table(table, rows)

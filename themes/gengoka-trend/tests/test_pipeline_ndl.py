@@ -23,6 +23,8 @@ def responses(overrides: dict[str, bytes] | None = None) -> dict[str, bytes]:
     for year in ndl.YEARS:
         for term in ndl.STAGE2_TERMS:
             out[ndl.url(ndl.STAGE2_CORPUS, term, year)] = response(0)
+        for term in ndl.STAGE3_TERMS:
+            out[ndl.url(ndl.STAGE3_CORPUS, term, year)] = response(0)
     out.update(overrides or {})
     return out
 
@@ -58,9 +60,12 @@ def test_fetch_stage_mart_count_titles_and_keep_the_denominator() -> None:
     staged = PIPELINE.run(Stage.STAGE, ctx)
     marted = PIPELINE.run(Stage.MART, ctx)
 
-    # 第 1 段 312 回 ＋ 第 2 段（図書の 4 語 × 26 年）104 回
+    # 第 1 段 312 回 ＋ 第 2 段（図書の 4 語 × 26 年）104 回 ＋ 第 3 段（12 語のうち第 1 段に
+    # 無い 10 語 × 26 年）260 回
     n_requests = len(ndl.CORPORA) * len(ndl.YEARS) * (1 + len(ndl.TERMS))
     n_requests += len(ndl.YEARS) * len(ndl.STAGE2_TERMS)
+    n_requests += len(ndl.YEARS) * len(set(ndl.STAGE3_TERMS) - set(ndl.TERMS))
+    assert n_requests == 312 + 104 + 260
     assert len(fetched.written) == len(fetcher.requested) == n_requests and fetched.skipped == ()
     assert all(r.license == ndl.LICENSE and r.theme == THEME for r in ctx.raw.records())
     assert set(staged.written) >= {NDL_HITS_TABLE, NDL_QUERIES_TABLE, NDL_TOTALS_TABLE}

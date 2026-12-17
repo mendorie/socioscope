@@ -33,6 +33,8 @@ def ndl_responses() -> dict[str, bytes]:
     for year in ndl.YEARS:
         for term in ndl.STAGE2_TERMS:
             out[ndl.url(ndl.STAGE2_CORPUS, term, year)] = response(0)
+        for term in ndl.STAGE3_TERMS:
+            out[ndl.url(ndl.STAGE3_CORPUS, term, year)] = response(0)
     return out
 
 

@@ -52,7 +52,39 @@ STAGE2_TERM_KEYS: dict[str, str] = {
     "話し方": "hanashikata",
     "文章術": "bunshojutsu",
 }
-_RAW_KEYS: dict[str, str] = {**TERM_KEYS, **STAGE2_TERM_KEYS}
+# 第 3 段（design「第 3 段: 前後の語の探索」。2026-12-15 に事後追加、判定しない）: 図書だけ。
+# 除外の規則は無い（本題名に文字列があれば 1 件）。分母は第 1 段の図書の総数。「自己肯定感」
+# 「メタ認知」は第 1 段の比較語でもあり、鍵が同じなので図書の raw は第 1 段のものをそのまま読む。
+STAGE3_CORPUS = "books"
+STAGE3_TERMS: tuple[str, ...] = (
+    "自己肯定感",
+    "自己効力感",
+    "マインドフルネス",
+    "レジリエンス",
+    "心理的安全性",
+    "傾聴",
+    "意思決定",
+    "解像度",
+    "メタ認知",
+    "構造化",
+    "抽象化",
+    "自己理解",
+)
+STAGE3_TERM_KEYS: dict[str, str] = {
+    "自己肯定感": "jikokoteikan",
+    "自己効力感": "jikokoryokukan",
+    "マインドフルネス": "mindfulness",
+    "レジリエンス": "resilience",
+    "心理的安全性": "shinriteki_anzensei",
+    "傾聴": "keicho",
+    "意思決定": "ishikettei",
+    "解像度": "kaizodo",
+    "メタ認知": "metaninchi",
+    "構造化": "kozoka",
+    "抽象化": "chushoka",
+    "自己理解": "jikorikai",
+}
+_RAW_KEYS: dict[str, str] = {**TERM_KEYS, **STAGE2_TERM_KEYS, **STAGE3_TERM_KEYS}
 # 書誌の追加項目（record_details）を読む検索: 対象語は図書・雑誌記事、第 2 段の語は図書。
 DETAIL_SCOPE: tuple[tuple[str, str], ...] = (
     *((corpus, TARGET) for corpus in CORPORA),

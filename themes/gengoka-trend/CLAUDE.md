@@ -2,6 +2,7 @@
 設計（問い・事前登録仮説 H1〜H5・用語と数え方・判定基準）: `design/themes/gengoka-trend.md`。規約: root `CLAUDE.md`、`.claude/rules/themes.md`。
 データソースの調査記録: `design/data-sources.md`（候補表の gengoka-trend 行）。採用済み: 国立国会図書館サーチ API（図書 = 指標 B、雑誌記事索引 = 指標 A。2026-12-13）、Google Trends の検索指数（指標 S。著者が画面から保存した CSV のみ、自動取得はしない。2026-12-14）。未実装: 国会会議録の発言検索（指標 D）。不採用: CiNii Research、Wikimedia Pageviews。
 第 2 段（設計書「第 2 段: 背景の仮説」B1〜B3。2026-12-15 に取得・stage を実装）: 図書の 4 語と、書誌の追加項目（雑誌名・NDLC・刊行月・出版者）。第 1 段の定数・表とは別に置く。
+第 3 段（設計書「第 3 段: 前後の語の探索」。2026-12-15 に取得・stage を実装。仮説なし・判定しない）: 図書の 12 語。`STAGE3_*` の定数と `stage3_*` の表に置き、`record_details` には入れない。
 
 ## 構成
 ```
@@ -17,6 +18,8 @@ src/theme_gengoka_trend/
                 `parse`（本題名・出版年・NDC の版と記号・言語。著者は読まない。fail-closed）、`complete` / `merge_months`
                 （全件が入っているか、月の和 = 年の件数）、`hit_rows`（本題名で数え直す）、`panel_rows`。
                 第 2 段: `STAGE2_TERMS` / `STAGE2_TERM_KEYS`（図書の 4 語。`TERMS` / `TERM_KEYS` には足さない）、
+                第 3 段: `STAGE3_TERMS` / `STAGE3_TERM_KEYS`（図書の 12 語。除外の規則なし。「自己肯定感」「メタ認知」は
+                第 1 段の比較語と同じ鍵 = 同じ raw を読む。`DETAIL_SCOPE` には足さない）。
                 `DETAIL_SCOPE`（追加項目を読む検索）、`parse_details`（雑誌名・NDLC・刊行の日付・出版者・issued。
                 著者は読まない。応答の検査は `parse` と同じ）、`pick_date`（「年.月」の形を優先）、`detail_rows`
   trends.py     Google Trends の CSV の純粋変換（HTTP なし）。`SOURCE`（google_trends）、`LICENSE`（帰属表示つき）、
@@ -39,15 +42,22 @@ tests/          Fake による状態テスト
 | `staged/ndl/totals` | corpus×year | total（題名条件なしの総数 = 分母）, source |
 | `staged/ndl/stage2_title_hits` | 第 2 段: 図書の 4 語（語彙力・伝え方・話し方・文章術）について API が返した書誌 1 件 | `title_hits` と同じ列（数え方は比較語と同じ: 本題名に文字列があれば counted） |
 | `staged/ndl/stage2_queries` | 第 2 段: 図書 × 4 語 × year | `queries` と同じ列。分母は `totals` の books を使う |
+| `staged/ndl/stage3_title_hits` | 第 3 段: 図書の 12 語（自己肯定感・自己効力感・マインドフルネス・レジリエンス・心理的安全性・傾聴・意思決定・解像度・メタ認知・構造化・抽象化・自己理解）について API が返した書誌 1 件 | `title_hits` と同じ列（`ndc2` で NDC 2 桁の内訳を見る。除外の規則なし: 本題名に文字列があれば counted）。「自己肯定感」「メタ認知」の行は `title_hits` の books の行と同じ書誌 |
+| `staged/ndl/stage3_queries` | 第 3 段: 図書 × 12 語 × year | `queries` と同じ列。分母は `totals` の books を使う |
 | `staged/ndl/record_details` | 書誌 × 検索（corpus×term×year×bib_id。`title_hits`（term = 言語化）・`stage2_title_hits` と 1 対 1 で結合できる） | corpus, term, year, bib_id, publication_name（雑誌名。図書は null）, ndlc（NDLC の記号）, date_raw（`dcterms:date`。複数あれば「年.月」の形で月が 1〜12 の最初のもの、無ければ最初のもの）, pub_year, pub_month（「年.月」の形のときだけ。ほかは null）, publisher（出版者 = 団体名。著者は読まない）, issued_all（`dcterms:issued` の全部）, source。同じ項目が複数あるときは出現順に重複を除いて `\|` でつなぐ（ndlc・publisher・issued_all・publication_name） |
 | `staged/google_trends/monthly` | 月（iso3×year×month×term） | iso3（JPN）, year, month, term（言語化）, value（検索指数 0〜100）, raw_name（元の CSV）, saved_at（ファイル名の保存時刻、分まで）, partial（保存した月 = 月の途中なら true）, source |
-| `marts/gengoka_trend_panel` | iso3×year×month×corpus×term×segment×metric×source（long） | iso3, year, month（0 = 年次、1〜12 = 月次）, corpus（books / articles / diet / search / wikipedia）, term（対象語・比較語・第 2 段の 4 語。分母の行は空文字）, segment（all / ndc:<2 桁> / ndc:none。第 2 段の 4 語は all だけ）, metric（hits = 本題名で数えた件数 / api_hits = API が返した件数 / total / index）, value, source |
+| `marts/gengoka_trend_panel` | iso3×year×month×corpus×term×segment×metric×source（long） | iso3, year, month（0 = 年次、1〜12 = 月次）, corpus（books / articles / diet / search / wikipedia）, term（対象語・比較語・第 2 段の 4 語・第 3 段の語。分母の行は空文字）, segment（all / ndc:<2 桁> / ndc:none。第 2 段の 4 語は all だけ。第 3 段の語は NDC の行も持つ）, metric（hits = 本題名で数えた件数 / api_hits = API が返した件数 / total / index）, value, source |
 
 ## 第 2 段の取得と stage（手順）
 1. `uv run socioscope run gengoka-trend fetch --only ndl_search`。raw にある第 1 段の 552 本は取り直さず、図書の 4 語 × 26 年（104 回、20 秒間隔で約 35 分。500 件を超えた年は 12 か月に分けて 12 回増える）だけを取る。続けて 3 回失敗したら止まるので、もう一度実行すれば続きから取る。
 2. `stage` → `stage2_title_hits`・`stage2_queries`・`record_details`。4 語の raw が無い年・照合（取得した行数 = API の件数、月の和 = 年の件数）が通らない年は表に入れず、`skipped` に出る。`record_details` の「言語化」の分は第 1 段の raw だけでできる。
 3. `mart`（`--only` は付けない）。パネルに 4 語の `api_hits`・`hits`（corpus = books、segment = all）が入る。第 1 段の行は変わらない。
 4. 第 2 段の値（雑誌名・NDLC・刊行月・出版者、4 語の年別の件数）は、R5〜R7 の分析が事前登録の基準で初めて見る。実装・照合で確かめるのは行数・欠損の数・一致の数だけ。
+
+## 第 3 段の取得と stage（手順）
+1. `uv run socioscope run gengoka-trend fetch --only ndl_search`。raw にあるもの（第 1 段・第 2 段、「自己肯定感」「メタ認知」の図書）は取り直さず、残りの 10 語 × 26 年（260 回、20 秒間隔で約 87 分。500 件を超えた年は 12 回増える）だけを取る。
+2. `stage` → `stage3_title_hits`・`stage3_queries`。raw が無い年・照合が通らない年は表に入れず、`skipped` に出る。10 語の raw が無い間も、第 1 段の raw を共有する 2 語の分（52 行）だけは表に入る。`record_details` には第 3 段の語を入れない（R5〜R7 の入力を変えない）。
+3. `mart`（`--only` は付けない）。第 1 段に無い 10 語の `api_hits`・`hits`（corpus = books、segment = all）と NDC の綱別（`ndc:NN` / `ndc:none`）の `hits` が入る。「自己肯定感」「メタ認知」は第 1 段の行が同じキー・同じ値で既にあるので足さない。既存の行は変わらない。
 
 ## Google Trends の CSV の受け口（手順）
 1. 著者が画面から CSV を保存する（地域 = 日本、期間 = 2004 年〜現在、ウェブ検索、語 = 「言語化」1 つ）。ファイル名は変えない（`time_series_JP_<期間の始まり>_<保存時刻>.csv`。地域と保存時刻をここから読む）。
@@ -60,7 +70,7 @@ tests/          Fake による状態テスト
 - Google Trends の値を使う report・記事には帰属表示「Data source: Google Trends (https://www.google.com/trends)」を付ける。raw の CSV はコミットしない。自動取得のコードを足さない。
 - 件数（`hits`）と総数（`total`）は別の行で持つ。比率は分析で計算し、分子と分母を必ず併記する。
 - 「多言語化」などは `terms.EXCLUDED_PREFIXES` で除外する。除外規則・比較語・基準期・判定基準は設計書で固定済みで、変えるときは設計書に「事後追加」と書く。
-- 第 1 段の成果（`ndl.TERMS`・`TERM_KEYS`、`title_hits`・`queries`・`totals`、mart の第 1 段の行、R1〜R4 の出力）は変えない。第 2 段は `STAGE2_*` の定数と `stage2_*`・`record_details` の表に置く。R1〜R4 の stdout は、mart の行数と source の一覧を表示する行だけが保存済みのものと違ってよい。
+- 第 1 段の成果（`ndl.TERMS`・`TERM_KEYS`、`title_hits`・`queries`・`totals`、mart の第 1 段の行、R1〜R4 の出力）は変えない。第 2 段は `STAGE2_*` の定数と `stage2_*`・`record_details` の表に置く。第 3 段は `STAGE3_*` の定数と `stage3_*` の表に置き、第 1 段・第 2 段の表と mart の既存の行、R1〜R7 の出力を変えない。R1〜R4 の stdout は、mart の行数と source の一覧を表示する行だけが保存済みのものと違ってよい。
 - 2025 年は書誌の登録の遅れがあるので暫定値として扱い、2024 年までの版を併記する。2026 年は使わない。
 - 原因は書かない。report では「時期が合う／合わない」とだけ書く（設計書「言えないこと」）。
 - 著者・発言者など個人別の集計はしない。集計件数のみ。
