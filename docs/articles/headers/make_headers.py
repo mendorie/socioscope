@@ -1725,8 +1725,9 @@ def crime_japan_part3() -> Path:
     _crime_badge(bg, 3)
     title_block(
         bg,
-        "在留外国人は 2 倍。検挙人員は？",
-        f"{base} → {end} 年。人数当たりの値が下がったのは 2022 年までで、その後はほぼ同じ水準",
+        "在留外国人が 2 倍に増えて、検挙される外国人も 2 倍に増えたのか",
+        f"{base} → {end} 年。在留外国人数は 2.03 倍、外国人の刑法犯検挙人員は 1.09 倍にとどまった",
+        size=26,
     )
     ax = fig.add_axes([0.07, 0.14, 0.78, 0.47])
     ax.axhline(1, color=MUTED, lw=1)
