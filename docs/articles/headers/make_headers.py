@@ -1789,8 +1789,9 @@ def crime_japan_part4() -> Path:
     _crime_badge(bg, 4)
     title_block(
         bg,
-        "在留外国人の 6 割は 20〜30 代",
-        "人口当たりの刑法犯検挙人員を、年齢と男女を揃えて日本人と比べる（2025 年）",
+        "外国人の検挙は、人口当たりで日本人より多いのか",
+        "在留外国人の 6 割は 20〜30 代。刑法犯検挙人員を、年齢と男女を揃えて比べた（2025 年）",
+        size=32,
     )
     tag(bg, 92, 470, "14 歳以上に占める 20〜39 歳の割合", BLUE)
     ax = fig.add_axes([0.20, 0.17, 0.36, 0.44])
@@ -1813,7 +1814,7 @@ def crime_japan_part4() -> Path:
     bg.text(
         x0 + 26,
         380,
-        "年齢と男女を揃えると、比は",
+        f"年齢と男女を揃えると、日本人の {m.u:.2f} 倍から",
         fontsize=15,
         fontweight="bold",
         color=ORANGE,
@@ -1822,7 +1823,7 @@ def crime_japan_part4() -> Path:
     bg.text(
         x0 + 26,
         310,
-        f"{m.reduction:.1%} 小さくなった",
+        f"日本全体の {m.sir:.2f} 倍に",
         fontsize=30,
         fontweight="bold",
         color=ORANGE,
