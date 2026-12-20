@@ -1871,8 +1871,8 @@ def crime_japan_part5() -> Path:
     _crime_badge(bg, 5)
     title_block(
         bg,
-        "外国人比率が上がった県ほど、認知件数率は上がったのか",
-        "47 都道府県で確かめると、計算方法しだいで関連は正にも負にもなった",
+        "外国人が増えた県ほど、刑法犯の認知件数は増えたのか",
+        "47 都道府県の 2012〜2025 年を比べても、その関係は確認できなかった",
         size=32,
     )
     ax = fig.add_axes([0.105, 0.215, 0.40, 0.395])
@@ -1892,8 +1892,8 @@ def crime_japan_part5() -> Path:
 
     x0 = 760
     for yv, label, v, color in (
-        (432, "事前に決めた計算", main, BLUE),
-        (300, "県ごとの傾向を除く計算", trend, ORANGE),
+        (432, "同じ県の中の変化で比べると", main, BLUE),
+        (300, "県ごとの長期の傾向も差し引くと", trend, ORANGE),
     ):
         bg.add_patch(
             FancyBboxPatch(
@@ -1916,19 +1916,26 @@ def crime_japan_part5() -> Path:
             va="center",
         )
     bg.text(
-        x0, 180, "どちら向きとも言えない", fontsize=24, fontweight="bold", color=INK, va="center"
+        x0,
+        180,
+        "計算方法を変えると、向きが逆になる",
+        fontsize=19,
+        fontweight="bold",
+        color=INK,
+        va="center",
     )
     bg.text(
         x0,
         140,
-        "外国人比率 1 ポイント当たりの件数（人口 10 万人当たり）",
+        "外国人比率 1 ポイント当たりの刑法犯認知件数（10 万人当たり）",
         fontsize=11,
         color=MUTED,
         va="center",
     )
     _crime_note(
         bg,
-        "縦軸は 47 県すべてで負。2012 年に件数率が高い県ほど下げ幅が大きく、その分が傾きに混ざる\n"
+        "縦軸は 47 県すべてで負。2012 年に認知件数率が高い県ほど"
+        "下げ幅が大きく、その分が傾きに混ざる\n"
         "どちらの値も、外国人の住民が増えると事件が増える・減ることを示さない",
         y=58,
     )
