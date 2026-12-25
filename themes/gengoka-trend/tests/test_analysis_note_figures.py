@@ -1,7 +1,10 @@
 import pytest
 
 from theme_gengoka_trend.analysis.a20261217_note_figures import (
+    CLARITY_TERMS,
+    EXPECTED_R9,
     check_expected,
+    clarity_side,
     field_label,
     field_rows,
     spread_labels,
@@ -79,3 +82,28 @@ def test_tied_groups() -> None:
 def test_year_tick_label_marks_only_the_provisional_year() -> None:
     assert year_tick_label(2025) == "2025\n（暫定）"
     assert year_tick_label(2024) == "2024"
+
+
+# ---- 証拠 9 ------------------------------------------------------------------------------
+
+
+def test_clarity_side_maps_terms_to_their_side_and_the_target() -> None:
+    assert clarity_side("図解") == "tsutaeru"
+    assert clarity_side("問い") == "taikou"
+    assert clarity_side("言語化") == "target"
+
+
+@pytest.mark.parametrize("term", ["タイパ", "わかりやすさ", "語彙力"])
+def test_clarity_side_rejects_terms_outside_the_two_sides(term: str) -> None:
+    with pytest.raises(ValueError, match="not a tsutaeru"):
+        clarity_side(term)
+
+
+def test_clarity_terms_are_sides_in_order_and_ordered_by_peak_within_tsutaeru() -> None:
+    sides = [clarity_side(t) for t in CLARITY_TERMS]
+    assert sides == ["tsutaeru"] * 6 + ["taikou"] * 2 + ["target"]
+    assert set(EXPECTED_R9) == set(CLARITY_TERMS)
+    peaks = [EXPECTED_R9[t][0] for t in CLARITY_TERMS[:6]]
+    assert peaks == sorted(peaks)
+    # 混ざりの大きい語は載せない
+    assert not {"要約", "わからない", "タイパ"} & set(CLARITY_TERMS)

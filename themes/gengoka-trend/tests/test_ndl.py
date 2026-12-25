@@ -357,3 +357,18 @@ def test_panel_rows_for_stage2_have_no_ndc_segment_and_no_total() -> None:
         ("語彙力", "all", "api_hits"): 3,
         ("語彙力", "all", "hits"): 2,
     }
+
+
+def test_merge_months_keeps_a_record_that_spans_every_month_once() -> None:
+    # 刊行が複数年にまたがる書誌は 12 か月すべての検索に当たる。年の件数は 13（12 冊 + 1 冊）。
+    months = [
+        ndl.parse(response(2, record(f"R1-I{m}", "x"), record("R1-MULTI", "y")))
+        for m in range(1, 13)
+    ]
+
+    merged = ndl.merge_months(13, months, "w")
+
+    assert len(merged) == 13
+    assert sum(r["bib_id"] == merged[1]["bib_id"] for r in merged) == 1
+    with pytest.raises(ValueError, match="do not add up"):
+        ndl.merge_months(14, months, "w")

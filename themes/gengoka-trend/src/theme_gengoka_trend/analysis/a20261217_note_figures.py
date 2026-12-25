@@ -1,6 +1,6 @@
-"""note 記事用の図 8 枚（R1〜R8 の図と同じ数値で、表記だけ一般読者向けに平易にしたもの）。
+"""note 記事用の図 9 枚（R1〜R9 の図と同じ数値で、表記だけ一般読者向けに平易にしたもの）。
 
-新しい推定はしない。数値は R1〜R8 の読み込み・照合・計算の関数を import して、各 R の main と
+新しい推定はしない。数値は R1〜R9 の読み込み・照合・計算の関数を import して、各 R の main と
 同じ手順で得る。各 R の stdout（reports/*.stdout.txt）の値と一致しなければ止まる
 （EXPECTED_*）。
 判定・閾値・基準期の帯・「主仕様」「探索的」などの表記は図に載せない。図の題も入れない
@@ -17,16 +17,20 @@ _plt / _style と色の定数に合わせる。
   note_months.png          R7 r7_months: 2022〜2025 年の月別の刊行冊数とヒット作
   note_labels.png          R6 r6_labels_rate: 「言語化」と 4 語の比率
   note_neighbors.png       R8 r8_rates_by_peak: 6 語の比率（縦に並べた小さな図、縦軸は共通）
+  note_clarity.png         R9 r9_rates_*: 9 語の比率（縦に並べた小さな図、縦軸は語ごと。
+                           2026-12-25 追加。「要約」「わからない」「タイパ」などは混ざりが
+                           大きいので載せない）
 
 2025 年の印（NDL の書誌の図すべてで同じ）: 棒は薄い色＋斜線、線は 2024→2025 を点線・2025 年を
 白抜きの点、横軸の目盛りは「2025\\n（暫定）」。
 
-決定的スクリプト。入力は R1〜R8 と同じ（data/marts と data/staged）。乱数・現在時刻なし。
+決定的スクリプト。入力は R1〜R9 と同じ（data/marts と data/staged）。乱数・現在時刻なし。
 
     uv run python -m theme_gengoka_trend.analysis.a20261217_note_figures \\
         [--data-dir data] [--fig-dir themes/gengoka-trend/reports/figures]
 
-純粋ヘルパ（field_rows, field_label, spread_labels, tied_groups, check_expected, year_tick_label）は
+純粋ヘルパ（field_rows, field_label, spread_labels, tied_groups, check_expected, year_tick_label,
+clarity_side）は
 tests/test_analysis_note_figures.py で検証する。
 """
 
@@ -49,6 +53,7 @@ from theme_gengoka_trend.analysis import a20261215_r5_journals as r5
 from theme_gengoka_trend.analysis import a20261215_r6_labels as r6
 from theme_gengoka_trend.analysis import a20261215_r7_months as r7
 from theme_gengoka_trend.analysis import a20261215_r8_neighbors as r8
+from theme_gengoka_trend.analysis import a20261220_r9_clarity as r9
 from theme_gengoka_trend.analysis.a20261214_r1_takeoff import (
     GRID,
     INK,
@@ -60,7 +65,7 @@ from theme_gengoka_trend.analysis.a20261214_r1_takeoff import (
     _plt,
     _style,
 )
-from theme_gengoka_trend.ndl import STAGE2_TERMS
+from theme_gengoka_trend.ndl import STAGE2_TERMS, STAGE4_GROUP_OF
 from theme_gengoka_trend.terms import TARGET
 
 PROVISIONAL_YEAR = SPAN[1]
@@ -106,6 +111,23 @@ NEIGHBOR_TERMS: tuple[str, ...] = (
     TARGET,
 )
 NEIGHBOR_FROM = 2008
+
+# 証拠 9: 伝える側 6 語（最大の年の順）、対抗する側 2 語、最後に言語化。縦軸は語ごと。
+CLARITY_TERMS: tuple[str, ...] = (
+    "図解",
+    "3分で",
+    "1分で",
+    "時短",
+    "わかりやすい",
+    "超入門",
+    "モヤモヤ",
+    "問い",
+    TARGET,
+)
+CLARITY_SIDE_NAME: dict[str, str] = {"tsutaeru": "伝える側", "taikou": "対抗する側"}
+CLARITY_COLOR: dict[str, str] = {"tsutaeru": "#5d6d7e", "taikou": SERIES[1], "target": SERIES[0]}
+CLARITY_HEADROOM = 1.45
+CLARITY_EARLY = 2008
 
 # ---- R の stdout の値（違えば止まる） ---------------------------------------------------------
 
@@ -154,6 +176,18 @@ EXPECTED_R8: dict[str, tuple[int, int]] = {
     "心理的安全性": (2023, 16),
     TARGET: (2025, 30),
 }
+# R9（2026-12-20-r9-neighbors-clarity.stdout.txt）: 最大の年と、その年の冊数（主の数え方）
+EXPECTED_R9: dict[str, tuple[int, int]] = {
+    "図解": (2006, 710),
+    "3分で": (2013, 20),
+    "1分で": (2019, 28),
+    "時短": (2020, 49),
+    "わかりやすい": (2023, 186),
+    "超入門": (2023, 138),
+    "モヤモヤ": (2024, 34),
+    "問い": (2025, 81),
+    TARGET: (2025, 30),
+}
 
 
 # ---- pure helpers -------------------------------------------------------------------------------
@@ -170,6 +204,17 @@ def check_expected(
         if round(float(got[k]), digits) != round(float(v), digits):
             msg = f"{what}: {k} = {got[k]} != {v} (R stdout)"
             raise ValueError(msg)
+
+
+def clarity_side(term: str) -> str:
+    """証拠 9 の語の側: tsutaeru / taikou / target（言語化）。決めない側などの語は止まる。"""
+    if term == TARGET:
+        return "target"
+    side = STAGE4_GROUP_OF.get(term)
+    if side not in CLARITY_SIDE_NAME:
+        msg = f"{term}: not a tsutaeru / taikou term"
+        raise ValueError(msg)
+    return str(side)
 
 
 def field_rows(counts: Mapping[str, int], none: int, keep: Sequence[str]) -> list[tuple[str, int]]:
@@ -828,6 +873,83 @@ def fig_neighbors(
     _save(fig, path, plt)
 
 
+def fig_clarity(
+    order: Sequence[str],
+    rates: Mapping[str, Mapping[int, float]],
+    hits: Mapping[str, Mapping[int, int]],
+    peaks: Mapping[str, r1.Peak],
+    path: Path,
+) -> None:
+    """証拠 9: 9 語を縦に並べる。件数の桁が語で違うので、縦軸は語ごと（0〜その語の最大）。"""
+    plt = _plt()
+    fig, axes = plt.subplots(len(order), 1, figsize=(7.6, 11.2), sharex=True)
+    ys = list(range(SPAN[0], SPAN[1] + 1))
+    for ax, t in zip(axes, order, strict=True):
+        side = clarity_side(t)
+        c = CLARITY_COLOR[side]
+        p = peaks[t]
+        _line(ax, ys, [rates[t][y] for y in ys], c, lw=2.2 if t == TARGET else 1.6, ms=2.4)
+        prov = p.max_year == PROVISIONAL_YEAR
+        early = p.max_year <= CLARITY_EARLY  # 語のラベルと重ならないよう右に置く
+        ax.plot(
+            [p.max_year],
+            [p.max_rate],
+            marker="o",
+            markersize=6,
+            mfc="white" if prov else c,
+            mec=c,
+            mew=1.4,
+            ls="",
+            zorder=3,
+        )
+        ax.annotate(
+            f"最大 {p.max_year} 年（{hits[t][p.max_year]} 冊{'、暫定' if prov else ''}）",
+            (p.max_year, p.max_rate),
+            xytext=(-8, 2) if prov else ((7, 3) if early else (0, 7)),
+            textcoords="offset points",
+            fontsize=7.5,
+            color=c,
+            ha="right" if prov else ("left" if early else "center"),
+            va="bottom",
+        )
+        label = t if side == "target" else f"{t}（{CLARITY_SIDE_NAME[side]}）"
+        ax.annotate(
+            label,
+            (0.005, 0.92),
+            xycoords="axes fraction",
+            fontsize=9,
+            fontweight="bold",
+            color=c,
+            va="top",
+        )
+        ax.set_ylim(0, p.max_rate * CLARITY_HEADROOM)
+        _style(ax)
+        ax.tick_params(labelsize=7)
+    axes[-1].set_xlim(SPAN[0] - 0.5, SPAN[1] + 0.5)
+    _year_ticks(axes[-1], [2000, 2005, 2010, 2015, 2020, 2025])
+    axes[-1].set_xlabel("出版年", fontsize=8, color=INK)
+    fig.supylabel(
+        "題名に語を含む図書（その年の図書 10 万冊あたり）。縦軸は語ごとに違う",
+        fontsize=8,
+        color=INK,
+    )
+    bottom = _footer(
+        fig,
+        [
+            "縦軸は 9 つの図で共通ではない（それぞれ 0 から、その語の最大より少し上まで）。"
+            "語の間で線の高さを比べることはできない。",
+            "伝える側の 6 語は比率が最大の年の順に上から並べた。"
+            "● = 2000〜2025 年で比率が最大の年（括弧内はその年の冊数）。",
+            "「わかりやすい」は表記のゆれ（わかりやすい／分かりやすい／分りやすい／解りやすい）を"
+            "合わせた値。「問い」は「問い直す」「問いかけ」などを含む。",
+            PROVISIONAL_LINES,
+        ],
+        NDL_SOURCE,
+    )
+    fig.tight_layout(rect=(0, bottom, 1, 1))
+    _save(fig, path, plt)
+
+
 # ---- main ----------------------------------------------------------------------------------------
 
 
@@ -846,7 +968,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     fig_dir: Path = args.fig_dir
     ys = list(range(SPAN[0], SPAN[1] + 1))
 
-    print("# note 記事用の図（R1〜R8 と同じ数値、2026-12-17）")
+    print("# note 記事用の図（R1〜R9 と同じ数値、2026-12-17。証拠 9 は 2026-12-25 に追加）")
     print("各 R の stdout（reports/*.stdout.txt）の値と照合済み（違えば止まる）。")
 
     # ---- R1（r1.main と同じ読み込み・照合）
@@ -1047,6 +1169,37 @@ def main(argv: Sequence[str] | None = None) -> None:
     for y in range(NEIGHBOR_FROM, SPAN[1] + 1):
         print(f"{y} | " + " | ".join(f"{rates8[t][y]:.3f}" for t in order))
     fig_neighbors(order, rates8, hits8, peaks8, fig_dir / "note_neighbors.png")
+
+    # ---- R9（r9.main と同じ照合・主の数え方）
+    th4 = pl.read_parquet(dd / "staged" / "ndl" / "stage4_title_hits.parquet")
+    q4 = pl.read_parquet(dd / "staged" / "ndl" / "stage4_queries.parquet")
+    r9.check_stage4(panel, th4, q4)
+    hits9 = {
+        t: r1._series(b8.filter((pl.col("metric") == "hits") & (pl.col("term") == t)), t)
+        for t in CLARITY_TERMS
+    }
+    if hits9[TARGET] != hits:
+        msg = "R9: 言語化 hits differ from R1"
+        raise ValueError(msg)
+    rates9 = {t: r1.per_100k(hits9[t], s.total) for t in CLARITY_TERMS}
+    peaks9 = {t: r1.peak_ratio(rates9[t]) for t in CLARITY_TERMS}
+    got9 = {t: (peaks9[t].max_year, hits9[t][peaks9[t].max_year]) for t in CLARITY_TERMS}
+    if got9 != EXPECTED_R9:
+        msg = f"R9: {got9} != {EXPECTED_R9}"
+        raise ValueError(msg)
+    print("\n## 証拠 9 note_clarity.png（R9）")
+    print("語 | 側 | 最大の年 | その年の比率（冊数）")
+    for t in CLARITY_TERMS:
+        pk = peaks9[t]
+        side = clarity_side(t)
+        print(
+            f"{t} | {CLARITY_SIDE_NAME.get(side, '言語化')} | {pk.max_year} "
+            f"| {pk.max_rate:.3f}（{hits9[t][pk.max_year]}）"
+        )
+    print("年 | " + " | ".join(CLARITY_TERMS))
+    for y in ys:
+        print(f"{y} | " + " | ".join(f"{rates9[t][y]:.3f}" for t in CLARITY_TERMS))
+    fig_clarity(CLARITY_TERMS, rates9, hits9, peaks9, fig_dir / "note_clarity.png")
 
     print("\n図:", ", ".join(p.name for p in sorted(fig_dir.glob("note_*.png"))))
 

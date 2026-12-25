@@ -19,7 +19,14 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from xml.etree import ElementTree as ET
 
-from theme_gengoka_trend.terms import COMPARISON_TERMS, TARGET, counts_as_target, preceding_chars
+from theme_gengoka_trend.terms import (
+    COMPARISON_TERMS,
+    DIGITS,
+    TARGET,
+    counts_as_target,
+    counts_unless_preceded_by,
+    preceding_chars,
+)
 
 SOURCE = "ndl_search"
 LICENSE = "出典明示で利用可（国立国会図書館書誌データ、https://www.ndl.go.jp/data/data_service/quickguide）"
@@ -84,7 +91,104 @@ STAGE3_TERM_KEYS: dict[str, str] = {
     "抽象化": "chushoka",
     "自己理解": "jikorikai",
 }
-_RAW_KEYS: dict[str, str] = {**TERM_KEYS, **STAGE2_TERM_KEYS, **STAGE3_TERM_KEYS}
+# 第 4 段（design「第 4 段: 『速く・短く・分かりやすく』の語と、それに対抗する語の探索」。
+# 2026-12-19 に事後追加、判定しない）: 図書の 18 語と、そのうち 3 語の雑誌記事。語は側（group）
+# ごとに持つ。表記のゆれは表記ごとに検索し（raw も表記ごと）、語の単位では書誌 ID で重複を除いて
+# 合算する。分母は第 1 段の総数。「伝え方」は第 2 段の語でもあり、鍵が同じなので図書の raw は
+# 第 2 段のものを読む。
+STAGE4_GROUPS: dict[str, tuple[str, ...]] = {
+    # 速く・短く・分かりやすく伝える側
+    "tsutaeru": ("わかりやすい", "1分で", "3分で", "図解", "超入門", "要約", "時短", "伝え方"),
+    # 対抗する側
+    "taikou": (
+        "ネガティブ・ケイパビリティ",
+        "わからない",
+        "モヤモヤ",
+        "言葉にできない",
+        "答えのない",
+        "問い",
+        "余白",
+    ),
+    # どちらの側とも決めない語
+    "mitei": ("タイパ", "ファスト教養", "わかりやすさ"),
+}
+STAGE4_TERMS: tuple[str, ...] = tuple(t for terms in STAGE4_GROUPS.values() for t in terms)
+STAGE4_GROUP_OF: dict[str, str] = {t: g for g, terms in STAGE4_GROUPS.items() for t in terms}
+# 表記 -> raw のファイル名に使う鍵。語ごとに、検索に投げる文字列を設計書の順に並べる。
+_STAGE4_VARIANT_KEYS: dict[str, dict[str, str]] = {
+    "わかりやすい": {
+        "わかりやすい": "wakariyasui_hira",
+        "分かりやすい": "wakariyasui_bun",
+        "分りやすい": "wakariyasui_bun_ri",
+        "解りやすい": "wakariyasui_kai",
+    },
+    "1分で": {
+        "1分で": "ippun_de_hankaku",
+        "１分で": "ippun_de_zenkaku",
+        "一分で": "ippun_de_kanji",
+    },
+    "3分で": {
+        "3分で": "sanpun_de_hankaku",
+        "３分で": "sanpun_de_zenkaku",
+        "三分で": "sanpun_de_kanji",
+    },
+    "図解": {"図解": "zukai"},
+    "超入門": {"超入門": "chonyumon"},
+    "要約": {"要約": "yoyaku"},
+    "時短": {"時短": "jitan"},
+    "伝え方": {"伝え方": "tsutaekata"},
+    "ネガティブ・ケイパビリティ": {
+        "ネガティブ・ケイパビリティ": "negative_capability_nakaguro",
+        "ネガティブケイパビリティ": "negative_capability",
+    },
+    "わからない": {
+        "わからない": "wakaranai_hira",
+        "分からない": "wakaranai_bun",
+        "解らない": "wakaranai_kai",
+    },
+    "モヤモヤ": {"モヤモヤ": "moyamoya_kata", "もやもや": "moyamoya_hira"},
+    "言葉にできない": {"言葉にできない": "kotoba_ni_dekinai"},
+    "答えのない": {"答えのない": "kotae_no_nai"},
+    "問い": {"問い": "toi"},
+    "余白": {"余白": "yohaku"},
+    "タイパ": {"タイパ": "taipa", "タイムパフォーマンス": "time_performance"},
+    "ファスト教養": {"ファスト教養": "fast_kyoyo"},
+    "わかりやすさ": {
+        "わかりやすさ": "wakariyasusa_hira",
+        "分かりやすさ": "wakariyasusa_bun",
+        "分りやすさ": "wakariyasusa_bun_ri",
+        "解りやすさ": "wakariyasusa_kai",
+    },
+}
+STAGE4_VARIANTS: dict[str, tuple[str, ...]] = {
+    t: tuple(_STAGE4_VARIANT_KEYS[t]) for t in STAGE4_TERMS
+}
+STAGE4_TERM_KEYS: dict[str, str] = {
+    v: k for keys in _STAGE4_VARIANT_KEYS.values() for v, k in keys.items()
+}
+# 前に数字が付く場合（「11分で」「二十一分で」）を除く表記。
+STAGE4_NO_DIGIT_BEFORE: frozenset[str] = frozenset(
+    (*STAGE4_VARIANTS["1分で"], *STAGE4_VARIANTS["3分で"])
+)
+# 雑誌記事の題名も取る 3 語（ほかは図書だけ）。
+STAGE4_ARTICLE_TERMS: tuple[str, ...] = ("ネガティブ・ケイパビリティ", "ファスト教養", "タイパ")
+# 「図解」は件数が桁違いに多く、応答が遅くて取得が止まりやすいので、最後に取る。
+STAGE4_SLOW_TERMS: tuple[str, ...] = ("図解",)
+STAGE4_SCOPE: tuple[tuple[str, str], ...] = (
+    *(("books", t) for t in STAGE4_TERMS if t not in STAGE4_SLOW_TERMS),
+    *(("articles", t) for t in STAGE4_ARTICLE_TERMS),
+    *(("books", t) for t in STAGE4_SLOW_TERMS),
+)
+# 検索の一覧: (資料群, 語, 表記)。年を掛けたものが年単位の問い合わせになる。
+STAGE4_SEARCHES: tuple[tuple[str, str, str], ...] = tuple(
+    (corpus, t, v) for corpus, t in STAGE4_SCOPE for v in STAGE4_VARIANTS[t]
+)
+_RAW_KEYS: dict[str, str] = {
+    **TERM_KEYS,
+    **STAGE2_TERM_KEYS,
+    **STAGE3_TERM_KEYS,
+    **STAGE4_TERM_KEYS,
+}
 # 書誌の追加項目（record_details）を読む検索: 対象語は図書・雑誌記事、第 2 段の語は図書。
 DETAIL_SCOPE: tuple[tuple[str, str], ...] = (
     *((corpus, TARGET) for corpus in CORPORA),
@@ -314,8 +418,14 @@ def in_title(title: str, term: str) -> bool:
 
 
 def counted(title: str, term: str) -> bool:
-    """設計書の数え方: 対象語は「多言語化」などを除く。比較語は本題名に文字列があれば数える。"""
-    return counts_as_target(title) if term == TARGET else term in title
+    """設計書の数え方: 対象語は「多言語化」などを除く。比較語は本題名に文字列があれば数える。
+
+    第 4 段の「1分で」「3分で」の表記は、直前が数字のもの（「11分で」）を除く。"""
+    if term == TARGET:
+        return counts_as_target(title)
+    if term in STAGE4_NO_DIGIT_BEFORE:
+        return counts_unless_preceded_by(title, term, DIGITS)
+    return term in title
 
 
 def hit_rows(
@@ -353,6 +463,64 @@ def hit_rows(
     return rows
 
 
+def stage4_row(term: str, row: Mapping[str, object]) -> dict[str, object]:
+    """表記で検索した行（``term`` に表記が入っている hit_rows / queries の行）→ 第 4 段の表の行。
+
+    ``term`` を語に置き換え、側（``term_group``）と表記（``variant``）の列を足す。"""
+    rest = {k: v for k, v in row.items() if k not in ("corpus", "term")}
+    return {
+        "corpus": row["corpus"],
+        "term": term,
+        "term_group": STAGE4_GROUP_OF[term],
+        "variant": row["term"],
+        **rest,
+    }
+
+
+def stage4_term_rows(
+    queries: Sequence[Mapping[str, object]], hits: Sequence[Mapping[str, object]]
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    """表記ごとの第 4 段の表 → 語の単位の (queries の行, 書誌の行)。``panel_rows`` に渡せる形。
+
+    同じ年に同じ書誌が 1 つの語の複数の表記に当たっても 1 回だけ数える（どれかの表記で数えて
+    いれば数える）。``api_hits`` は API が返した異なる書誌の数。年をまたぐ重複は第 1〜3 段と同じく
+    そのまま（検索した年ごとに数える）。
+    """
+    merged: dict[tuple[str, str, int, str], dict[str, object]] = {}
+    for h in hits:
+        key = (str(h["corpus"]), str(h["term"]), int(str(h["year"])), str(h["bib_id"]))
+        if key not in merged:
+            merged[key] = {
+                "corpus": key[0],
+                "term": key[1],
+                "year": key[2],
+                "bib_id": key[3],
+                "ndc2": h["ndc2"],
+                "in_title": False,
+                "counted": False,
+            }
+        merged[key]["in_title"] = bool(merged[key]["in_title"] or h["in_title"])
+        merged[key]["counted"] = bool(merged[key]["counted"] or h["counted"])
+    term_hits = list(merged.values())
+    term_queries: list[dict[str, object]] = []
+    for corpus, term, year in dict.fromkeys(
+        (str(q["corpus"]), str(q["term"]), int(str(q["year"]))) for q in queries
+    ):
+        mine = [h for k, h in merged.items() if k[:3] == (corpus, term, year)]
+        term_queries.append(
+            {
+                "corpus": corpus,
+                "term": term,
+                "year": year,
+                "api_hits": len(mine),
+                "in_title": sum(1 for h in mine if h["in_title"]),
+                "counted": sum(1 for h in mine if h["counted"]),
+                "source": SOURCE,
+            }
+        )
+    return term_queries, term_hits
+
+
 def detail_rows(
     corpus: str, term: str, year: int, records: Sequence[Mapping[str, object]]
 ) -> list[dict[str, object]]:
@@ -373,16 +541,24 @@ def detail_rows(
 def merge_months(
     year_total: int, months: Sequence[Page], where: str
 ) -> tuple[dict[str, object], ...]:
-    """500 件を超えた年: 12 か月の応答をつなぐ。月の件数の和 = 年の件数でなければ止まる。"""
+    """500 件を超えた年: 12 か月の応答をつなぐ。
+
+    月の件数の和（月をまたぐ同じ書誌は 1 回）= 年の件数でなければ止まる。"""
     if len(months) != 12:
         msg = f"ndl {where}: expected 12 monthly pages, got {len(months)}"
         raise ValueError(msg)
     for i, p in enumerate(months, start=1):
         complete(p, f"{where} m{i:02d}")
-    if sum(p.number_of_records for p in months) != year_total:
-        msg = f"ndl {where}: monthly counts do not add up to the yearly count {year_total}"
-        raise ValueError(msg)
-    return tuple(r for p in months for r in p.records)
+    records = tuple(r for p in months for r in p.records)
+    if len(records) != year_total:
+        # 刊行が複数年にまたがる書誌（date が「2002-2004」など）は、どの月の検索にも当たる。
+        # 書誌 ID でまとめた数が年の件数と合えば、同じ書誌を 1 回だけ残す。
+        distinct = tuple({r["bib_id"]: r for r in records}.values())
+        if len(records) < year_total or len(distinct) != year_total:
+            msg = f"ndl {where}: monthly counts do not add up to the yearly count {year_total}"
+            raise ValueError(msg)
+        return distinct
+    return records
 
 
 def complete(page: Page, where: str) -> tuple[dict[str, object], ...]:

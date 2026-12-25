@@ -104,6 +104,18 @@ def mart(ctx: Context) -> StageResult:
                     _not_in_stage1(hits3),
                     [],
                 )
+            if NDL_STAGE4_QUERIES_TABLE in tables:
+                # 第 4 段の語: 表記をまとめた語の単位（同じ書誌は 1 回）の api_hits / hits と、
+                # 図書の NDC の綱別。第 2 段の語でもある「伝え方」は第 2 段の行があるので足さない。
+                hits4 = (
+                    ctx.tables.read_table(NDL_STAGE4_HITS_TABLE)
+                    if NDL_STAGE4_HITS_TABLE in tables
+                    else []
+                )
+                term_queries, term_hits = ndl.stage4_term_rows(
+                    ctx.tables.read_table(NDL_STAGE4_QUERIES_TABLE), hits4
+                )
+                rows += ndl.panel_rows(_only_stage4(term_queries), _only_stage4(term_hits), [])
         else:
             skipped.append(f"{ndl.SOURCE}: staged tables missing (run stage)")
     if ctx.wants(trends.SOURCE):
@@ -140,7 +152,11 @@ NDL_DETAILS_TABLE = "staged/ndl/record_details"  # 書誌 × 検索: 雑誌名�
 # 第 3 段（design「第 3 段: 前後の語の探索」）。図書の 12 語。record_details には入れない。
 NDL_STAGE3_HITS_TABLE = "staged/ndl/stage3_title_hits"  # 列は title_hits と同じ
 NDL_STAGE3_QUERIES_TABLE = "staged/ndl/stage3_queries"  # 列は queries と同じ
+# 第 4 段（design「第 4 段」）。図書の 18 語と 3 語の雑誌記事。表記（variant）ごとに 1 行。
+NDL_STAGE4_HITS_TABLE = "staged/ndl/stage4_title_hits"  # title_hits の列 ＋ term_group・variant
+NDL_STAGE4_QUERIES_TABLE = "staged/ndl/stage4_queries"  # queries の列 ＋ term_group・variant
 _NDL_MAX_FAILURES = 3
+_EARLIER_TERMS = frozenset((*ndl.TERMS, *ndl.STAGE2_TERMS, *ndl.STAGE3_TERMS))
 
 
 class _StopSourceError(Exception):
@@ -149,6 +165,10 @@ class _StopSourceError(Exception):
 
 def _not_in_stage1(rows: list[dict[str, object]]) -> list[dict[str, object]]:
     return [r for r in rows if r["term"] not in ndl.TERMS]
+
+
+def _only_stage4(rows: list[dict[str, object]]) -> list[dict[str, object]]:
+    return [r for r in rows if r["term"] not in _EARLIER_TERMS]
 
 
 def _ndl_get(
@@ -201,6 +221,12 @@ def _fetch_ndl(ctx: Context, written: list[str], skipped: list[str]) -> None:
         for year in ndl.YEARS:
             for term in ndl.STAGE3_TERMS:
                 _fetch_ndl_term_year(ctx, written, skipped, failures, ndl.STAGE3_CORPUS, term, year)
+        # 第 4 段: 表記ごとに検索する（図書の 18 語と、3 語の雑誌記事）。途中で止まっても語が丸ごと
+        # 残るように、1 つの検索の全部の年を取ってから次の検索へ進む。第 2 段の語でもある「伝え方」
+        # は raw にあるので取り直さない。
+        for corpus, _, variant in ndl.STAGE4_SEARCHES:
+            for year in ndl.YEARS:
+                _fetch_ndl_term_year(ctx, written, skipped, failures, corpus, variant, year)
     except _StopSourceError:
         return
 
@@ -316,6 +342,29 @@ def _stage_ndl(ctx: Context, written: list[str], skipped: list[str]) -> None:
             if counted is not None:
                 hits3.extend(counted[0])
                 queries3.append(counted[1])
+    # 第 4 段: 表記ごとに 1 行。ある年に 1 つでも表記が欠ける・照合が通らない語は、その年の全部の
+    # 表記を表に入れない（語の単位の合算が欠けた表記を除いた数にならないようにする）。
+    hits4: list[dict[str, object]] = []
+    queries4: list[dict[str, object]] = []
+    for corpus, term in ndl.STAGE4_SCOPE:
+        for year in ndl.YEARS:
+            parts = [
+                # 第 1〜3 段の語でもある表記の欠け・照合の失敗は、上の loop が書いている。
+                _ndl_term_year(
+                    ctx,
+                    [] if corpus == "books" and variant in _EARLIER_TERMS else skipped,
+                    corpus,
+                    variant,
+                    year,
+                )
+                for variant in ndl.STAGE4_VARIANTS[term]
+            ]
+            whole = [p for p in parts if p is not None]
+            if len(whole) != len(parts):
+                continue
+            for variant_hits, variant_query in whole:
+                hits4.extend(ndl.stage4_row(term, r) for r in variant_hits)
+                queries4.append(ndl.stage4_row(term, variant_query))
     for table, rows in (
         (NDL_HITS_TABLE, hits),
         (NDL_QUERIES_TABLE, queries),
@@ -325,6 +374,8 @@ def _stage_ndl(ctx: Context, written: list[str], skipped: list[str]) -> None:
         (NDL_DETAILS_TABLE, details),
         (NDL_STAGE3_HITS_TABLE, hits3),
         (NDL_STAGE3_QUERIES_TABLE, queries3),
+        (NDL_STAGE4_HITS_TABLE, hits4),
+        (NDL_STAGE4_QUERIES_TABLE, queries4),
     ):
         if rows:
             ctx.tables.write_table(table, rows)

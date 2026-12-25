@@ -10,6 +10,7 @@ from theme_gengoka_trend.pipeline import (
     NDL_STAGE2_HITS_TABLE,
     NDL_STAGE2_QUERIES_TABLE,
     NDL_STAGE3_QUERIES_TABLE,
+    NDL_STAGE4_QUERIES_TABLE,
     NDL_TOTALS_TABLE,
     PANEL_TABLE,
     THEME,
@@ -48,10 +49,14 @@ def put_raw(
 def put_stage1_raw(ctx: Context) -> None:
     """第 1 段の raw が全部ある状態（「言語化」は図書・雑誌記事とも 2024 年に書誌がある）。
 
-    第 3 段の語の raw も 0 件で置く（第 2 段の取得・stage だけを見るため）。"""
+    第 3 段の語と、第 4 段の検索（第 2 段の語でもある「伝え方」を除く）の raw も 0 件で置く
+    （第 2 段の取得・stage だけを見るため）。"""
     for year in ndl.YEARS:
         for term in ndl.STAGE3_TERMS:
             put_raw(ctx, ndl.STAGE3_CORPUS, term, year, response(0))
+        for corpus, _, variant in ndl.STAGE4_SEARCHES:
+            if variant not in ndl.STAGE2_TERMS:
+                put_raw(ctx, corpus, variant, year, response(0))
     for corpus in ndl.CORPORA:
         for year in ndl.YEARS:
             put_raw(ctx, corpus, None, year, response(1000, record("R0-I0", "何か")))
@@ -182,6 +187,7 @@ def test_stage_writes_the_stage2_tables_with_the_columns_of_the_stage1_tables() 
         NDL_STAGE2_QUERIES_TABLE,
         NDL_DETAILS_TABLE,
         NDL_STAGE3_QUERIES_TABLE,
+        NDL_STAGE4_QUERIES_TABLE,
     }
     hits1, hits2 = (ctx.tables.read_table(t) for t in (NDL_HITS_TABLE, NDL_STAGE2_HITS_TABLE))
     q1, q2 = (ctx.tables.read_table(t) for t in (NDL_QUERIES_TABLE, NDL_STAGE2_QUERIES_TABLE))
@@ -249,6 +255,7 @@ def test_without_the_stage2_raw_only_the_target_term_details_are_written() -> No
         *STAGE1_TABLES,
         NDL_DETAILS_TABLE,
         NDL_STAGE3_QUERIES_TABLE,
+        NDL_STAGE4_QUERIES_TABLE,
     }
     assert NDL_STAGE2_HITS_TABLE not in ctx.tables.list_tables()
     assert NDL_STAGE2_QUERIES_TABLE not in ctx.tables.list_tables()
