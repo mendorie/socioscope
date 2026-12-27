@@ -1937,6 +1937,46 @@ def crime_japan_part5() -> Path:
     return _crime_save(fig, "2026-11-29-note-crime-japan-part5-prefectures-and-conclusions.png")
 
 
+# ---- 2026-12-27 以降の記事の配色（.claude/skills/note-style/SKILL.md「図とヘッダーの配色」） ----
+# 背景 = 薄いグレー、メイン = ネイビー、強調 = オレンジ。
+# これより前の記事のヘッダーは元の配色のまま。
+NOTE_BG, NOTE_NAVY, NOTE_ORANGE, NOTE_SUB = "#eceef1", "#1f3a68", "#eb6834", "#6b7482"
+
+
+def note_canvas() -> tuple[plt.Figure, plt.Axes]:
+    fig, bg = canvas()
+    fig.patch.set_facecolor(NOTE_BG)
+    return fig, bg
+
+
+def note_title_block(
+    bg: plt.Axes, title: str, sub: str, *, y: float = 600, size: float = 40
+) -> None:
+    bg.text(64, y, title, fontsize=size, fontweight=900, color=NOTE_NAVY, va="top", ha="left")
+    bg.text(66, y - 70, sub, fontsize=17, color=NOTE_SUB, va="top", ha="left")
+
+
+def note_tag(bg: plt.Axes, x: float, y: float, text: str, *, accent: bool = False) -> None:
+    tag(bg, x, y, text, NOTE_ORANGE if accent else NOTE_NAVY)
+
+
+def note_axes(ax: plt.Axes) -> None:
+    _bare(ax)
+    ax.set_facecolor(NOTE_BG)
+    ax.tick_params(colors=NOTE_SUB)
+
+
+def note_source(bg: plt.Axes, text: str) -> None:
+    bg.text(W - 40, 18, f"出典: {text} / socioscope", fontsize=9, color=NOTE_SUB, ha="right")
+
+
+def note_save(fig: plt.Figure, name: str) -> Path:
+    out = OUT / name
+    fig.savefig(out, dpi=DPI, facecolor=NOTE_BG)
+    plt.close(fig)
+    return out
+
+
 def gengoka_trend() -> Path:
     panel = pl.read_parquet(MARTS / "gengoka_trend_panel.parquet").filter(
         (pl.col("corpus") == "books")
@@ -1952,21 +1992,16 @@ def gengoka_trend() -> Path:
     for y, want in marks.items():
         assert books[y] == want, (y, books[y])
 
-    navy, gray, sub = "#1f3a68", "#eceef1", "#6b7482"
-    fig, bg = canvas()
-    fig.patch.set_facecolor(gray)
-    bg.text(
-        64, 600, "「言語化」は、いつ広がったのか", fontsize=40, fontweight=900, color=navy, va="top"
-    )
-    bg.text(
-        66, 530, "本の題名で数えると、2023 年から急に増えていた", fontsize=17, color=sub, va="top"
+    fig, bg = note_canvas()
+    note_title_block(
+        bg, "「言語化」は、いつ広がったのか", "本の題名で数えると、2023 年から急に増えていた"
     )
     ax = fig.add_axes([0.07, 0.11, 0.86, 0.50])
     years = list(books)
     ax.bar(
         years,
         [books[y] for y in years],
-        color=[ORANGE if y >= 2023 else navy for y in years],
+        color=[NOTE_ORANGE if y >= 2023 else NOTE_NAVY for y in years],
         width=0.72,
     )
     for y, v in marks.items():
@@ -1978,31 +2013,19 @@ def gengoka_trend() -> Path:
             textcoords="offset points",
             fontsize=15,
             fontweight="bold",
-            color=navy,
+            color=NOTE_NAVY,
             ha="center",
         )
     ax.set_xlim(1999, 2027)
     ax.set_ylim(0, 36)
     ax.set_xticks([2000, 2005, 2010, 2015, 2020, 2023, 2025])
     ax.set_yticks([])
-    _bare(ax)
-    ax.set_facecolor(gray)
-    ax.tick_params(colors=sub)
-    tag(bg, 92, 470, "2022 年まで 年 0〜5 冊", navy)
-    tag(bg, 372, 470, "2023 年から 11 → 15 → 30 冊", ORANGE)
-    bg.text(736, 470, "題名に「言語化」を含む図書の冊数", fontsize=14, color=sub, va="center")
-    bg.text(
-        W - 40,
-        18,
-        "出典: 国立国会図書館書誌データを加工 / socioscope",
-        fontsize=9,
-        color=sub,
-        ha="right",
-    )
-    out = OUT / "2026-12-15-note-gengoka-trend.png"
-    fig.savefig(out, dpi=DPI, facecolor=gray)
-    plt.close(fig)
-    return out
+    note_axes(ax)
+    note_tag(bg, 92, 470, "2022 年まで 年 0〜5 冊")
+    note_tag(bg, 372, 470, "2023 年から 11 → 15 → 30 冊", accent=True)
+    bg.text(736, 470, "題名に「言語化」を含む図書の冊数", fontsize=14, color=NOTE_SUB, va="center")
+    note_source(bg, "国立国会図書館書誌データを加工")
+    return note_save(fig, "2026-12-15-note-gengoka-trend.png")
 
 
 if __name__ == "__main__":
