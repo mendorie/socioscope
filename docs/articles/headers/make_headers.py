@@ -1937,6 +1937,59 @@ def crime_japan_part5() -> Path:
     return _crime_save(fig, "2026-11-29-note-crime-japan-part5-prefectures-and-conclusions.png")
 
 
+def gengoka_trend() -> Path:
+    panel = pl.read_parquet(MARTS / "gengoka_trend_panel.parquet").filter(
+        (pl.col("corpus") == "books")
+        & (pl.col("term") == "言語化")
+        & (pl.col("segment") == "all")
+        & (pl.col("metric") == "hits")
+        & (pl.col("month") == 0)
+    )
+    books = {int(y): int(v) for y, v in panel.select("year", "value").sort("year").iter_rows()}
+    assert (min(books), max(books)) == (2000, 2025), (min(books), max(books))
+    assert max(v for y, v in books.items() if y <= 2022) == 5, books
+    marks = {2023: 11, 2024: 15, 2025: 30}
+    for y, want in marks.items():
+        assert books[y] == want, (y, books[y])
+
+    fig, bg = canvas()
+    title_block(
+        bg,
+        "「言語化」は、いつ広がったのか",
+        "本の題名で数えると、2023 年から急に増えていた",
+    )
+    ax = fig.add_axes([0.07, 0.11, 0.86, 0.50])
+    years = list(books)
+    ax.bar(
+        years,
+        [books[y] for y in years],
+        color=[ORANGE if y >= 2023 else BLUE for y in years],
+        width=0.72,
+    )
+    for y, v in marks.items():
+        label = f"{v} 冊（暫定）" if y == 2025 else f"{v} 冊"
+        ax.annotate(
+            label,
+            (y, v),
+            xytext=(0, 8),
+            textcoords="offset points",
+            fontsize=15,
+            fontweight="bold",
+            color=INK,
+            ha="center",
+        )
+    ax.set_xlim(1999, 2027)
+    ax.set_ylim(0, 36)
+    ax.set_xticks([2000, 2005, 2010, 2015, 2020, 2023, 2025])
+    ax.set_yticks([])
+    _bare(ax)
+    tag(bg, 92, 470, "2022 年まで 年 0〜5 冊", BLUE)
+    tag(bg, 372, 470, "2023 年から 11 → 15 → 30 冊", ORANGE)
+    bg.text(736, 470, "題名に「言語化」を含む図書の冊数", fontsize=14, color=MUTED, va="center")
+    _crime_source(bg, "国立国会図書館書誌データを加工")
+    return _crime_save(fig, "2026-12-15-note-gengoka-trend.png")
+
+
 if __name__ == "__main__":
     for p in (
         growth_fertility(),
@@ -1959,5 +2012,6 @@ if __name__ == "__main__":
         crime_japan_part3(),
         crime_japan_part4(),
         crime_japan_part5(),
+        gengoka_trend(),
     ):
         print(p)
