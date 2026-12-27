@@ -19,6 +19,7 @@ members = [
     "socioscope-workspace",
     "theme-bicycle-industry",
     "theme-crime-japan",
+    "theme-gengoka-trend",
     "theme-growth-fertility",
     "theme-parliament-size",
     "theme-wealth-population-distribution",
@@ -1928,6 +1929,7 @@ dev = [
     { name = "socioscope-core" },
     { name = "theme-bicycle-industry" },
     { name = "theme-crime-japan" },
+    { name = "theme-gengoka-trend" },
     { name = "theme-growth-fertility" },
     { name = "theme-parliament-size" },
     { name = "theme-wealth-population-distribution" },
@@ -1950,6 +1952,7 @@ dev = [
     { name = "socioscope-core", editable = "packages/core" },
     { name = "theme-bicycle-industry", editable = "themes/bicycle-industry" },
     { name = "theme-crime-japan", editable = "themes/crime-japan" },
+    { name = "theme-gengoka-trend", editable = "themes/gengoka-trend" },
     { name = "theme-growth-fertility", editable = "themes/growth-fertility" },
     { name = "theme-parliament-size", editable = "themes/parliament-size" },
     { name = "theme-wealth-population-distribution", editable = "themes/wealth-population-distribution" },
@@ -2077,6 +2080,29 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.9" },
     { name = "socioscope-core", editable = "packages/core" },
     { name = "xlrd", specifier = ">=2.0" },
+]
+
+[[package]]
+name = "theme-gengoka-trend"
+version = "0.1.0"
+source = { editable = "themes/gengoka-trend" }
+dependencies = [
+    { name = "matplotlib" },
+    { name = "numpy" },
+    { name = "polars" },
+    { name = "pyarrow" },
+    { name = "pydantic" },
+    { name = "socioscope-core" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "matplotlib", specifier = ">=3.9" },
+    { name = "numpy", specifier = ">=2.0" },
+    { name = "polars", specifier = ">=1.0" },
+    { name = "pyarrow", specifier = ">=17" },
+    { name = "pydantic", specifier = ">=2.9" },
+    { name = "socioscope-core", editable = "packages/core" },
 ]
 
 [[package]]

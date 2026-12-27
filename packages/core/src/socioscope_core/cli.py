@@ -55,6 +55,7 @@ def build_context(settings: Settings, sources: frozenset[str] | None = None) -> 
         fetcher=HttpxFetcher(
             user_agent=settings.user_agent,
             user_agent_by_host=_user_agents_by_host(settings),
+            min_interval_by_host=settings.min_interval_by_host,
         ),
         raw=FilesystemRawStore(data / "raw"),
         tables=ParquetTableStore(data),

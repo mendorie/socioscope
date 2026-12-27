@@ -27,6 +27,7 @@ analyze: marts → themes/<theme>/reports/*.md （ノートブック or スク�
 - `design/themes/bicycle-industry.md`
 - `design/themes/parliament-size.md`
 - `design/themes/crime-japan.md`
+- `design/themes/gengoka-trend.md`
 
 ## 非スコープ（当面）
 - 個人レベルのマイクロデータ（匿名化済みでも扱わない。集計統計のみ）

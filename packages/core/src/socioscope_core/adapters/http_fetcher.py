@@ -13,6 +13,9 @@ class HttpxFetcher:
     *user_agent* identifies this project. Some public sites (e.g. www.meti.go.jp) answer 403 to
     any non-browser User-Agent; *user_agent_by_host* maps such hosts to the UA to send there,
     so the exception is explicit and recorded (design/data-sources.md) instead of global.
+
+    *min_interval_by_host* spaces out requests to hosts that throttle hard (seconds between
+    the start of two consecutive requests to that host); other hosts are not delayed.
     """
 
     def __init__(
@@ -25,7 +28,12 @@ class HttpxFetcher:
         transport: httpx.BaseTransport | None = None,
         rate_limit_attempts: int = 5,
         sleep: Callable[[float], None] = time.sleep,
+        min_interval_by_host: Mapping[str, float] | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        self._min_interval = dict(min_interval_by_host or {})
+        self._clock = clock
+        self._last_request: dict[str, float] = {}
         self._ua_by_host = dict(user_agent_by_host or {})
         self._rate_limit_attempts = rate_limit_attempts
         self._sleep = sleep
@@ -50,6 +58,7 @@ class HttpxFetcher:
         host = urlsplit(url).hostname or ""
         if host in self._ua_by_host:
             headers["User-Agent"] = self._ua_by_host[host]
+        self._wait_for_turn(host)
         try:
             resp = self._with_backoff(url, headers, body)
             resp.raise_for_status()
@@ -57,6 +66,17 @@ class HttpxFetcher:
             msg = f"fetch failed: {url} ({type(e).__name__})"
             raise FetchError(msg) from e
         return resp.content
+
+    def _wait_for_turn(self, host: str) -> None:
+        interval = self._min_interval.get(host)
+        if interval is None:
+            return
+        last = self._last_request.get(host)
+        if last is not None:
+            remaining = interval - (self._clock() - last)
+            if remaining > 0:
+                self._sleep(remaining)
+        self._last_request[host] = self._clock()
 
     def _with_backoff(
         self, url: str, headers: dict[str, str], body: dict[str, object] | None

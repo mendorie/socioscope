@@ -87,3 +87,24 @@ def test_post_json_sends_body_and_host_user_agent() -> None:
     )
     method, ua, body = seen[0]
     assert method == "POST" and ua == "browser" and b'"companyId"' in body
+
+
+def test_min_interval_spaces_out_requests_to_that_host_only() -> None:
+    seen: list[tuple[str, str]] = []
+    waits: list[float] = []
+    now = [100.0]
+
+    def sleep(seconds: float) -> None:
+        waits.append(seconds)
+        now[0] += seconds
+
+    f = make(seen, min_interval_by_host={"slow.example": 20.0}, sleep=sleep, clock=lambda: now[0])
+    f.fetch("https://slow.example/a")
+    now[0] += 5.0
+    f.fetch("https://slow.example/b")
+    f.fetch("https://example.org/x")
+    now[0] += 30.0
+    f.fetch("https://slow.example/c")
+
+    assert waits == [15.0]
+    assert [h for h, _ in seen] == ["slow.example", "slow.example", "example.org", "slow.example"]

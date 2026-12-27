@@ -19,6 +19,11 @@ class Settings(BaseSettings):
     browser_ua_hosts: list[str] = Field(
         default=["www.meti.go.jp"], alias="SOCIOSCOPE_BROWSER_UA_HOSTS"
     )
+    # Hosts that throttle hard (429 at a 12 s pace was observed on ndlsearch.ndl.go.jp): minimum
+    # seconds between two requests to the host. Recorded in design/data-sources.md.
+    min_interval_by_host: dict[str, float] = Field(
+        default={"ndlsearch.ndl.go.jp": 20.0}, alias="SOCIOSCOPE_MIN_INTERVAL_BY_HOST"
+    )
     # SEC EDGAR requires a User-Agent that identifies the requester (name + contact). Left unset,
     # sec.gov answers 403 and the pipeline reports the source as skipped (fail-closed).
     sec_contact: str | None = Field(default=None, alias="SOCIOSCOPE_SEC_CONTACT")
