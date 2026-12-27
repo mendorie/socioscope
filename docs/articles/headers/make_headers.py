@@ -1952,18 +1952,21 @@ def gengoka_trend() -> Path:
     for y, want in marks.items():
         assert books[y] == want, (y, books[y])
 
+    navy, gray, sub = "#1f3a68", "#eceef1", "#6b7482"
     fig, bg = canvas()
-    title_block(
-        bg,
-        "「言語化」は、いつ広がったのか",
-        "本の題名で数えると、2023 年から急に増えていた",
+    fig.patch.set_facecolor(gray)
+    bg.text(
+        64, 600, "「言語化」は、いつ広がったのか", fontsize=40, fontweight=900, color=navy, va="top"
+    )
+    bg.text(
+        66, 530, "本の題名で数えると、2023 年から急に増えていた", fontsize=17, color=sub, va="top"
     )
     ax = fig.add_axes([0.07, 0.11, 0.86, 0.50])
     years = list(books)
     ax.bar(
         years,
         [books[y] for y in years],
-        color=[ORANGE if y >= 2023 else BLUE for y in years],
+        color=[ORANGE if y >= 2023 else navy for y in years],
         width=0.72,
     )
     for y, v in marks.items():
@@ -1975,7 +1978,7 @@ def gengoka_trend() -> Path:
             textcoords="offset points",
             fontsize=15,
             fontweight="bold",
-            color=INK,
+            color=navy,
             ha="center",
         )
     ax.set_xlim(1999, 2027)
@@ -1983,11 +1986,23 @@ def gengoka_trend() -> Path:
     ax.set_xticks([2000, 2005, 2010, 2015, 2020, 2023, 2025])
     ax.set_yticks([])
     _bare(ax)
-    tag(bg, 92, 470, "2022 年まで 年 0〜5 冊", BLUE)
+    ax.set_facecolor(gray)
+    ax.tick_params(colors=sub)
+    tag(bg, 92, 470, "2022 年まで 年 0〜5 冊", navy)
     tag(bg, 372, 470, "2023 年から 11 → 15 → 30 冊", ORANGE)
-    bg.text(736, 470, "題名に「言語化」を含む図書の冊数", fontsize=14, color=MUTED, va="center")
-    _crime_source(bg, "国立国会図書館書誌データを加工")
-    return _crime_save(fig, "2026-12-15-note-gengoka-trend.png")
+    bg.text(736, 470, "題名に「言語化」を含む図書の冊数", fontsize=14, color=sub, va="center")
+    bg.text(
+        W - 40,
+        18,
+        "出典: 国立国会図書館書誌データを加工 / socioscope",
+        fontsize=9,
+        color=sub,
+        ha="right",
+    )
+    out = OUT / "2026-12-15-note-gengoka-trend.png"
+    fig.savefig(out, dpi=DPI, facecolor=gray)
+    plt.close(fig)
+    return out
 
 
 if __name__ == "__main__":

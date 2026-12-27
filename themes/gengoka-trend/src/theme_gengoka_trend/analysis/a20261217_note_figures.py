@@ -55,11 +55,9 @@ from theme_gengoka_trend.analysis import a20261215_r7_months as r7
 from theme_gengoka_trend.analysis import a20261215_r8_neighbors as r8
 from theme_gengoka_trend.analysis import a20261220_r9_clarity as r9
 from theme_gengoka_trend.analysis.a20261214_r1_takeoff import (
-    GRID,
     INK,
     MUTED,
     ROOT_DIR,
-    SERIES,
     SPAN,
     THEME_DIR,
     _plt,
@@ -67,6 +65,17 @@ from theme_gengoka_trend.analysis.a20261214_r1_takeoff import (
 )
 from theme_gengoka_trend.ndl import STAGE2_TERMS, STAGE4_GROUP_OF
 from theme_gengoka_trend.terms import TARGET
+
+# 記事用の配色（2026-12-27、著者の指定。見た目だけで、数値と図の形は変えない）:
+# 背景 = 薄いグレー、主 = ネイビー、強調 = オレンジ。R1〜R10 の report の図は元の配色のまま。
+BG = "#eceef1"
+NAVY = "#1f3a68"
+ORANGE = "#eb6834"
+SERIES: tuple[str, str] = (NAVY, ORANGE)
+GRID = "#d5d9df"
+BAND = "#dde1e6"  # 期間を示す帯
+REST = "#8791a0"  # 主でも強調でもない系列
+NONE_COLOR = "#c3c8cf"  # 分類なし・その他
 
 PROVISIONAL_YEAR = SPAN[1]
 PROVISIONAL_ALPHA = 0.4
@@ -125,7 +134,7 @@ CLARITY_TERMS: tuple[str, ...] = (
     TARGET,
 )
 CLARITY_SIDE_NAME: dict[str, str] = {"tsutaeru": "伝える側", "taikou": "対抗する側"}
-CLARITY_COLOR: dict[str, str] = {"tsutaeru": "#5d6d7e", "taikou": SERIES[1], "target": SERIES[0]}
+CLARITY_COLOR: dict[str, str] = {"tsutaeru": REST, "taikou": SERIES[1], "target": SERIES[0]}
 CLARITY_HEADROOM = 1.45
 CLARITY_EARLY = 2008
 
@@ -335,7 +344,10 @@ def _footer(fig: Any, notes: Sequence[str], source: str) -> float:
 
 def _save(fig: Any, path: Path, plt: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(path, dpi=160)
+    fig.patch.set_facecolor(BG)
+    for ax in fig.axes:
+        ax.set_facecolor(BG)
+    fig.savefig(path, dpi=160, facecolor=BG)
     plt.close(fig)
 
 
@@ -420,7 +432,7 @@ def fig_fields(
     ]
     vals = [v for _, v in rows]
     colors = [
-        SERIES[0] if k == "33" else r2.NONE_COLOR if k in ("other", "none") else r2.OTHER_COLOR
+        SERIES[0] if k == "33" else NONE_COLOR if k in ("other", "none") else r2.OTHER_COLOR
         for k, _ in rows
     ]
     pos = list(range(len(rows)))
@@ -474,7 +486,7 @@ def fig_books_articles(
     ys = list(range(SPAN[0], SPAN[1] + 1))
     cb, ca = SERIES[0], SERIES[1]
     lo, hi = r1.BASE
-    ax.axvspan(lo - 0.5, hi + 0.5, color="#f1f1f1", zorder=0)
+    ax.axvspan(lo - 0.5, hi + 0.5, color=BAND, zorder=0)
     ax.annotate(
         f"{lo}〜{hi} 年\n図書 {base_counts[0]} 冊、雑誌記事 {base_counts[1]} 件",
         ((lo + hi) / 2, 0.97),
@@ -664,7 +676,7 @@ def fig_months(
     window_n: int,
     path: Path,
 ) -> None:
-    """証拠 6: 月別の刊行冊数。灰 = すべての分野、青 = 6 分野（ヒット作を除く）、橙 = ヒット作。"""
+    """証拠 6: 月別の刊行冊数。灰 = すべての分野、紺 = 6 分野（ヒット作を除く）、橙 = ヒット作。"""
     plt = _plt()
     from matplotlib.patches import Patch
 
@@ -672,7 +684,7 @@ def fig_months(
     xs = list(range(len(keys)))
     fig, ax = plt.subplots(figsize=(7.8, 4.4))
     lo, hi = keys.index(r7.WINDOW_START), keys.index(r7.WINDOW_END)
-    ax.axvspan(lo - 0.5, hi + 0.5, color="#f1f1f1", zorder=0)
+    ax.axvspan(lo - 0.5, hi + 0.5, color=BAND, zorder=0)
     gray, blue, orange = "#c9c9c9", SERIES[0], SERIES[1]
     for x, k in zip(xs, keys, strict=True):
         prov = k[0] == PROVISIONAL_YEAR
@@ -700,7 +712,7 @@ def fig_months(
             )
     top = max(allm.values()) * 1.55
     ax.annotate(
-        f"2023 年 1〜10 月\nヒット作以外に、6 つの分野の本が\n別々の出版社から {window_n} 冊（青）",
+        f"2023 年 1〜10 月\nヒット作以外に、6 つの分野の本が\n別々の出版社から {window_n} 冊（紺）",
         ((lo + hi) / 2, 0.97),
         xycoords=ax.get_xaxis_transform(),
         fontsize=7.5,
@@ -731,7 +743,7 @@ def fig_months(
         fig,
         [
             "1 冊は国立国会図書館の書誌 1 件。刊行月は書誌の日付による。"
-            "青の棒はヒット作を除いた冊数で、ヒット作はその上に重ねた。",
+            "紺の棒はヒット作を除いた冊数で、ヒット作はその上に重ねた。",
             "6 つの分野は日本十進分類法の倫理学・道徳、経済、社会、商業、言語、日本語。",
             PROVISIONAL_BARS,
         ],
@@ -815,7 +827,7 @@ def fig_neighbors(
     ys = list(range(NEIGHBOR_FROM, SPAN[1] + 1))
     ymax = max(p.max_rate for p in peaks.values()) * 1.35
     for ax, t in zip(axes, order, strict=True):
-        c = SERIES[0] if t == TARGET else "#5d6d7e"
+        c = SERIES[0] if t == TARGET else REST
         p = peaks[t]
         _line(ax, ys, [rates[t][y] for y in ys], c, lw=2.2 if t == TARGET else 1.6, ms=2.4)
         prov = p.max_year == PROVISIONAL_YEAR
