@@ -372,3 +372,117 @@ def test_merge_months_keeps_a_record_that_spans_every_month_once() -> None:
     assert sum(r["bib_id"] == merged[1]["bib_id"] for r in merged) == 1
     with pytest.raises(ValueError, match="do not add up"):
         ndl.merge_months(14, months, "w")
+
+
+# ---- 第 5 段: 図書の 8 語（表記のゆれごとに検索。側の区別・除外の規則なし）
+
+
+def test_every_stage5_variant_has_its_own_raw_key_and_the_earlier_constants_stay() -> None:
+    variants = [v for vs in ndl.STAGE5_VARIANTS.values() for v in vs]
+    assert set(ndl.STAGE5_TERM_KEYS) == set(variants) and len(variants) == 12
+    names = [ndl.raw_name("books", v, 2020) for v in variants]
+    assert len(set(names)) == 12 and all(n.isascii() for n in names)
+    assert ndl.raw_name("books", "わかったつもり", 2020) == "books_wakatta_tsumori_hira_2020.xml"
+    assert ndl.raw_name("books", "聴く力", 2012, 3) == "books_kiku_chikara_cho_2012_m03.xml"
+    assert ndl.raw_name("books", "待つ", 2020) == "books_matsu_2020.xml"
+    # 第 1〜4 段のどの語・表記・鍵とも重ならない（同じ raw を読む語は無い）。
+    earlier = {
+        **ndl.TERM_KEYS,
+        **ndl.STAGE2_TERM_KEYS,
+        **ndl.STAGE3_TERM_KEYS,
+        **ndl.STAGE4_TERM_KEYS,
+    }
+    assert not set(variants) & set(earlier)
+    assert not set(ndl.STAGE5_TERM_KEYS.values()) & {*earlier.values(), "total"}
+    assert not set(ndl.STAGE5_TERMS) & {
+        *ndl.TERMS,
+        *ndl.STAGE2_TERMS,
+        *ndl.STAGE3_TERMS,
+        *ndl.STAGE4_TERMS,
+    }
+    assert ndl.TERMS == ("言語化", "見える化", "可視化", "メタ認知", "自己肯定感")
+    assert ndl.STAGE2_TERMS == ("語彙力", "伝え方", "話し方", "文章術")
+    assert len(ndl.STAGE3_TERMS) == 12 and len(ndl.STAGE4_TERMS) == 18
+    assert len(ndl.STAGE4_SEARCHES) == 38
+    assert ndl.raw_name("books", "わからない", 2020) == "books_wakaranai_hira_2020.xml"
+    assert not set(ndl.STAGE5_TERMS) & {t for _, t in ndl.DETAIL_SCOPE}
+
+
+def test_stage5_variants_are_counted_when_the_main_title_has_the_string() -> None:
+    titles = ("待つということ", "お待ちください", "11待つ", "分からなさを抱えて", "沈黙")
+    records = ndl.parse(response(5, *(record(f"R5-{i}", t) for i, t in enumerate(titles)))).records
+
+    matsu = ndl.hit_rows("books", "待つ", 2020, records)
+    wakaranasa = ndl.hit_rows("books", "分からなさ", 2020, records)
+
+    assert [(r["in_title"], r["counted"]) for r in matsu] == [
+        (True, True),
+        (False, False),
+        (True, True),
+        (False, False),
+        (False, False),
+    ]
+    assert [r["counted"] for r in wakaranasa] == [False, False, False, True, False]
+    assert all("creator" not in r and "term_group" not in r for r in matsu)
+
+
+def test_stage5_variants_of_one_term_do_not_contain_each_other_or_a_stage4_variant() -> None:
+    for variants in ndl.STAGE5_VARIANTS.values():
+        for a in variants:
+            assert not [b for b in variants if a != b and a in b]
+    # 第 4 段の「わからない」と第 5 段の「わからなさ」は別の文字列（互いに含まない）。
+    for mine in ndl.STAGE5_VARIANTS["わからなさ"]:
+        for theirs in ndl.STAGE4_VARIANTS["わからない"]:
+            assert mine not in theirs and theirs not in mine
+
+
+def test_stage5_row_swaps_the_variant_for_the_term_and_adds_no_group() -> None:
+    row = {"corpus": "books", "term": "聴く力", "year": 2012, "api_hits": 1, "source": "ndl_search"}
+
+    assert ndl.stage5_row("聞く力", row) == {
+        "corpus": "books",
+        "term": "聞く力",
+        "variant": "聴く力",
+        "year": 2012,
+        "api_hits": 1,
+        "source": "ndl_search",
+    }
+    assert list(ndl.stage5_row("聞く力", row)) == [
+        "corpus",
+        "term",
+        "variant",
+        "year",
+        "api_hits",
+        "source",
+    ]
+
+
+def test_stage4_term_rows_also_merge_the_stage5_variants() -> None:
+    def hit(variant: str, bib: str, counted: bool) -> dict[str, object]:
+        return ndl.stage5_row(
+            "聞く力",
+            {
+                "corpus": "books",
+                "term": variant,
+                "year": 2012,
+                "bib_id": bib,
+                "ndc2": "80",
+                "in_title": counted,
+                "counted": counted,
+            },
+        )
+
+    hits = [hit("聞く力", "b1", True), hit("聴く力", "b1", False), hit("聴く力", "b2", True)]
+    queries = [
+        ndl.stage5_row("聞く力", {"corpus": "books", "term": v, "year": y})
+        for y in (2012, 2013)
+        for v in ("聞く力", "聴く力")
+    ]
+
+    term_queries, term_hits = ndl.stage4_term_rows(queries, hits)
+
+    assert [(q["term"], q["year"], q["api_hits"], q["counted"]) for q in term_queries] == [
+        ("聞く力", 2012, 2, 2),
+        ("聞く力", 2013, 0, 0),
+    ]
+    assert [(h["bib_id"], h["counted"]) for h in term_hits] == [("b1", True), ("b2", True)]

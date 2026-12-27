@@ -11,6 +11,7 @@ from theme_gengoka_trend.pipeline import (
     NDL_STAGE2_QUERIES_TABLE,
     NDL_STAGE3_QUERIES_TABLE,
     NDL_STAGE4_QUERIES_TABLE,
+    NDL_STAGE5_QUERIES_TABLE,
     NDL_TOTALS_TABLE,
     PANEL_TABLE,
     THEME,
@@ -54,7 +55,7 @@ def put_stage1_raw(ctx: Context) -> None:
     for year in ndl.YEARS:
         for term in ndl.STAGE3_TERMS:
             put_raw(ctx, ndl.STAGE3_CORPUS, term, year, response(0))
-        for corpus, _, variant in ndl.STAGE4_SEARCHES:
+        for corpus, _, variant in (*ndl.STAGE4_SEARCHES, *ndl.STAGE5_SEARCHES):
             if variant not in ndl.STAGE2_TERMS:
                 put_raw(ctx, corpus, variant, year, response(0))
     for corpus in ndl.CORPORA:
@@ -188,6 +189,7 @@ def test_stage_writes_the_stage2_tables_with_the_columns_of_the_stage1_tables() 
         NDL_DETAILS_TABLE,
         NDL_STAGE3_QUERIES_TABLE,
         NDL_STAGE4_QUERIES_TABLE,
+        NDL_STAGE5_QUERIES_TABLE,
     }
     hits1, hits2 = (ctx.tables.read_table(t) for t in (NDL_HITS_TABLE, NDL_STAGE2_HITS_TABLE))
     q1, q2 = (ctx.tables.read_table(t) for t in (NDL_QUERIES_TABLE, NDL_STAGE2_QUERIES_TABLE))
@@ -256,6 +258,7 @@ def test_without_the_stage2_raw_only_the_target_term_details_are_written() -> No
         NDL_DETAILS_TABLE,
         NDL_STAGE3_QUERIES_TABLE,
         NDL_STAGE4_QUERIES_TABLE,
+        NDL_STAGE5_QUERIES_TABLE,
     }
     assert NDL_STAGE2_HITS_TABLE not in ctx.tables.list_tables()
     assert NDL_STAGE2_QUERIES_TABLE not in ctx.tables.list_tables()

@@ -183,11 +183,45 @@ STAGE4_SCOPE: tuple[tuple[str, str], ...] = (
 STAGE4_SEARCHES: tuple[tuple[str, str, str], ...] = tuple(
     (corpus, t, v) for corpus, t in STAGE4_SCOPE for v in STAGE4_VARIANTS[t]
 )
+# 第 5 段（design「第 5 段: 『言語化』『分かりやすさ』を疑う側の語の追加探索」。2026-12-27 に
+# 事後追加、判定しない）: 図書の 8 語。側（group）の区別も除外の規則も無い（本題名に表記の文字列が
+# あれば 1 件）。表記のゆれは第 4 段と同じく表記ごとに検索し、語の単位では書誌 ID で重複を除いて
+# 合算する（``stage4_term_rows`` を使う）。分母は第 1 段の図書の総数。第 1〜4 段と同じ raw を読む
+# 語は無い。
+STAGE5_CORPUS = "books"
+_STAGE5_VARIANT_KEYS: dict[str, dict[str, str]] = {
+    "わかったつもり": {
+        "わかったつもり": "wakatta_tsumori_hira",
+        "分かったつもり": "wakatta_tsumori_bun",
+    },
+    "わからなさ": {"わからなさ": "wakaranasa_hira", "分からなさ": "wakaranasa_bun"},
+    "言葉にならない": {
+        "言葉にならない": "kotoba_ni_naranai_kanji",
+        "ことばにならない": "kotoba_ni_naranai_hira",
+    },
+    "聞く力": {"聞く力": "kiku_chikara_mon", "聴く力": "kiku_chikara_cho"},
+    "沈黙": {"沈黙": "chinmoku"},
+    "待つ": {"待つ": "matsu"},
+    "急がない": {"急がない": "isoganai"},
+    "考え続ける": {"考え続ける": "kangaetsuzukeru"},
+}
+STAGE5_TERMS: tuple[str, ...] = tuple(_STAGE5_VARIANT_KEYS)
+STAGE5_VARIANTS: dict[str, tuple[str, ...]] = {
+    t: tuple(keys) for t, keys in _STAGE5_VARIANT_KEYS.items()
+}
+STAGE5_TERM_KEYS: dict[str, str] = {
+    v: k for keys in _STAGE5_VARIANT_KEYS.values() for v, k in keys.items()
+}
+STAGE5_SCOPE: tuple[tuple[str, str], ...] = tuple((STAGE5_CORPUS, t) for t in STAGE5_TERMS)
+STAGE5_SEARCHES: tuple[tuple[str, str, str], ...] = tuple(
+    (corpus, t, v) for corpus, t in STAGE5_SCOPE for v in STAGE5_VARIANTS[t]
+)
 _RAW_KEYS: dict[str, str] = {
     **TERM_KEYS,
     **STAGE2_TERM_KEYS,
     **STAGE3_TERM_KEYS,
     **STAGE4_TERM_KEYS,
+    **STAGE5_TERM_KEYS,
 }
 # 書誌の追加項目（record_details）を読む検索: 対象語は図書・雑誌記事、第 2 段の語は図書。
 DETAIL_SCOPE: tuple[tuple[str, str], ...] = (
@@ -477,10 +511,18 @@ def stage4_row(term: str, row: Mapping[str, object]) -> dict[str, object]:
     }
 
 
+def stage5_row(term: str, row: Mapping[str, object]) -> dict[str, object]:
+    """表記で検索した行 → 第 5 段の表の行。``term`` を語に置き換え、表記（``variant``）の列を足す
+    （第 5 段に側は無い）。"""
+    rest = {k: v for k, v in row.items() if k not in ("corpus", "term")}
+    return {"corpus": row["corpus"], "term": term, "variant": row["term"], **rest}
+
+
 def stage4_term_rows(
     queries: Sequence[Mapping[str, object]], hits: Sequence[Mapping[str, object]]
 ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
-    """表記ごとの第 4 段の表 → 語の単位の (queries の行, 書誌の行)。``panel_rows`` に渡せる形。
+    """表記ごとの第 4 段・第 5 段の表 → 語の単位の (queries の行, 書誌の行)。``panel_rows`` に
+    渡せる形。
 
     同じ年に同じ書誌が 1 つの語の複数の表記に当たっても 1 回だけ数える（どれかの表記で数えて
     いれば数える）。``api_hits`` は API が返した異なる書誌の数。年をまたぐ重複は第 1〜3 段と同じく

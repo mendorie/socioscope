@@ -415,8 +415,9 @@ def check_stage4(
     *,
     skip_terms: Sequence[str] = (SHARED_STAGE2,),
     years: tuple[int, int] = SPAN,
+    variants: Mapping[str, Sequence[str]] = STAGE4_VARIANTS,
 ) -> None:
-    """照合。合わなければ止まる。
+    """照合。合わなければ止まる（variants を渡せば第 5 段の表にも使える）。
 
     (1) stage4_title_hits の (corpus, 表記, 年, 書誌) は重複しない。
     (2) 表記 × 年: 行数 = stage4_queries の api_hits、本題名にある行 = in_title、
@@ -461,7 +462,7 @@ def check_stage4(
         raise ValueError(msg)
     pairs = sorted({(c, t) for c, t, _, _ in qd})
     for c, t in pairs:
-        for var in STAGE4_VARIANTS[t]:
+        for var in variants[t]:
             miss = [y for y in ys if (c, t, var, y) not in qd]
             if miss:
                 msg = f"{c} {t} {var}: queries lack years {miss}"

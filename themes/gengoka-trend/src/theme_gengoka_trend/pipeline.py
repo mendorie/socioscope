@@ -116,6 +116,18 @@ def mart(ctx: Context) -> StageResult:
                     ctx.tables.read_table(NDL_STAGE4_QUERIES_TABLE), hits4
                 )
                 rows += ndl.panel_rows(_only_stage4(term_queries), _only_stage4(term_hits), [])
+            if NDL_STAGE5_QUERIES_TABLE in tables:
+                # 第 5 段の語: 数え方は第 4 段と同じ（表記をまとめ、同じ年の同じ書誌は 1 回）。
+                # api_hits / hits と NDC の綱別。第 1〜4 段と同じ語は無い。
+                hits5 = (
+                    ctx.tables.read_table(NDL_STAGE5_HITS_TABLE)
+                    if NDL_STAGE5_HITS_TABLE in tables
+                    else []
+                )
+                rows += ndl.panel_rows(
+                    *ndl.stage4_term_rows(ctx.tables.read_table(NDL_STAGE5_QUERIES_TABLE), hits5),
+                    [],
+                )
         else:
             skipped.append(f"{ndl.SOURCE}: staged tables missing (run stage)")
     if ctx.wants(trends.SOURCE):
@@ -155,6 +167,9 @@ NDL_STAGE3_QUERIES_TABLE = "staged/ndl/stage3_queries"  # 列は queries と同�
 # 第 4 段（design「第 4 段」）。図書の 18 語と 3 語の雑誌記事。表記（variant）ごとに 1 行。
 NDL_STAGE4_HITS_TABLE = "staged/ndl/stage4_title_hits"  # title_hits の列 ＋ term_group・variant
 NDL_STAGE4_QUERIES_TABLE = "staged/ndl/stage4_queries"  # queries の列 ＋ term_group・variant
+# 第 5 段（design「第 5 段」）。図書の 8 語。表記（variant）ごとに 1 行。側の列は無い。
+NDL_STAGE5_HITS_TABLE = "staged/ndl/stage5_title_hits"  # title_hits の列 ＋ variant
+NDL_STAGE5_QUERIES_TABLE = "staged/ndl/stage5_queries"  # queries の列 ＋ variant
 _NDL_MAX_FAILURES = 3
 _EARLIER_TERMS = frozenset((*ndl.TERMS, *ndl.STAGE2_TERMS, *ndl.STAGE3_TERMS))
 
@@ -225,6 +240,11 @@ def _fetch_ndl(ctx: Context, written: list[str], skipped: list[str]) -> None:
         # 残るように、1 つの検索の全部の年を取ってから次の検索へ進む。第 2 段の語でもある「伝え方」
         # は raw にあるので取り直さない。
         for corpus, _, variant in ndl.STAGE4_SEARCHES:
+            for year in ndl.YEARS:
+                _fetch_ndl_term_year(ctx, written, skipped, failures, corpus, variant, year)
+        # 第 5 段: 図書の 8 語を表記ごとに検索する。第 4 段と同じく 1 つの検索の全部の年を取って
+        # から次の検索へ進む。
+        for corpus, _, variant in ndl.STAGE5_SEARCHES:
             for year in ndl.YEARS:
                 _fetch_ndl_term_year(ctx, written, skipped, failures, corpus, variant, year)
     except _StopSourceError:
@@ -348,23 +368,20 @@ def _stage_ndl(ctx: Context, written: list[str], skipped: list[str]) -> None:
     queries4: list[dict[str, object]] = []
     for corpus, term in ndl.STAGE4_SCOPE:
         for year in ndl.YEARS:
-            parts = [
-                # 第 1〜3 段の語でもある表記の欠け・照合の失敗は、上の loop が書いている。
-                _ndl_term_year(
-                    ctx,
-                    [] if corpus == "books" and variant in _EARLIER_TERMS else skipped,
-                    corpus,
-                    variant,
-                    year,
-                )
-                for variant in ndl.STAGE4_VARIANTS[term]
-            ]
-            whole = [p for p in parts if p is not None]
-            if len(whole) != len(parts):
-                continue
+            whole = _ndl_variants_year(ctx, skipped, corpus, ndl.STAGE4_VARIANTS[term], year)
             for variant_hits, variant_query in whole:
                 hits4.extend(ndl.stage4_row(term, r) for r in variant_hits)
                 queries4.append(ndl.stage4_row(term, variant_query))
+    # 第 5 段: 第 4 段と同じ決まり（表記ごとに 1 行、表記が欠ける語のその年は入れない）。側の列は
+    # 無い。書誌の追加項目は読まない。
+    hits5: list[dict[str, object]] = []
+    queries5: list[dict[str, object]] = []
+    for corpus, term in ndl.STAGE5_SCOPE:
+        for year in ndl.YEARS:
+            whole = _ndl_variants_year(ctx, skipped, corpus, ndl.STAGE5_VARIANTS[term], year)
+            for variant_hits, variant_query in whole:
+                hits5.extend(ndl.stage5_row(term, r) for r in variant_hits)
+                queries5.append(ndl.stage5_row(term, variant_query))
     for table, rows in (
         (NDL_HITS_TABLE, hits),
         (NDL_QUERIES_TABLE, queries),
@@ -376,10 +393,32 @@ def _stage_ndl(ctx: Context, written: list[str], skipped: list[str]) -> None:
         (NDL_STAGE3_QUERIES_TABLE, queries3),
         (NDL_STAGE4_HITS_TABLE, hits4),
         (NDL_STAGE4_QUERIES_TABLE, queries4),
+        (NDL_STAGE5_HITS_TABLE, hits5),
+        (NDL_STAGE5_QUERIES_TABLE, queries5),
     ):
         if rows:
             ctx.tables.write_table(table, rows)
             written.append(table)
+
+
+def _ndl_variants_year(
+    ctx: Context, skipped: list[str], corpus: str, variants: tuple[str, ...], year: int
+) -> list[tuple[list[dict[str, object]], dict[str, object]]]:
+    """1 つの語の全部の表記 × 1 年の (title_hits の行, queries の行)。1 つでも表記が欠ける・照合が
+    通らないときは、理由を *skipped* に書いて空のリスト（その語のその年は表に入れない）。"""
+    parts = [
+        # 第 1〜3 段の語でもある表記の欠け・照合の失敗は、先の loop が書いている。
+        _ndl_term_year(
+            ctx,
+            [] if corpus == "books" and variant in _EARLIER_TERMS else skipped,
+            corpus,
+            variant,
+            year,
+        )
+        for variant in variants
+    ]
+    whole = [p for p in parts if p is not None]
+    return whole if len(whole) == len(parts) else []
 
 
 def _ndl_term_year(
