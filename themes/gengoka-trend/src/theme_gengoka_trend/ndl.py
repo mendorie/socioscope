@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import calendar
 import re
+import unicodedata
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -216,12 +217,77 @@ STAGE5_SCOPE: tuple[tuple[str, str], ...] = tuple((STAGE5_CORPUS, t) for t in ST
 STAGE5_SEARCHES: tuple[tuple[str, str, str], ...] = tuple(
     (corpus, t, v) for corpus, t in STAGE5_SCOPE for v in STAGE5_VARIANTS[t]
 )
+# 第 6 段（design「第 6 段: 社会的な要因の候補の整理」。2026-12-27 に事後追加、判定しない）: 図書の
+# 16 語と参考の 1 語（合わせて 26 の表記）。側の区別も除外の規則も無い。表記ごとに検索し、
+# 語の単位では書誌 ID で重複を
+# 除いて合算する（``stage4_term_rows`` を使う）。分母は第 1 段の図書の総数。「心理的安全性」は
+# 第 3 段の語でもあり、鍵が同じなので raw は第 3 段のものを読む。
+STAGE6_CORPUS = "books"
+_STAGE6_VARIANT_KEYS: dict[str, dict[str, str]] = {
+    # D1 職場の変化
+    "1on1": {"1on1": "one_on_one_tsume", "ワンオンワン": "one_on_one_kana"},
+    "フィードバック": {"フィードバック": "feedback"},
+    "テレワーク": {
+        "テレワーク": "telework",
+        "リモートワーク": "remote_work",
+        "在宅勤務": "zaitaku_kinmu",
+    },
+    "心理的安全性": {"心理的安全性": "shinriteki_anzensei"},
+    # D2 SNS・推し活・発信
+    "推し": {"推し": "oshi"},
+    "SNS": {"SNS": "sns", "ソーシャルメディア": "social_media"},
+    "発信力": {"発信力": "hasshinryoku", "発信術": "hasshinjutsu"},
+    "感想": {"感想": "kanso"},
+    # D3 能力主義・自己責任
+    "コミュニケーション能力": {
+        "コミュニケーション能力": "communication_noryoku",
+        "コミュニケーション力": "communication_ryoku",
+        "コミュ力": "comyu_ryoku",
+    },
+    "自己分析": {"自己分析": "jikobunseki"},
+    "説明力": {"説明力": "setsumeiryoku"},
+    "伝わらない": {"伝わらない": "tsutawaranai"},
+    "自己責任": {"自己責任": "jikosekinin"},
+    "能力主義": {"能力主義": "noryokushugi", "メリトクラシー": "meritocracy"},
+    # D4 生成 AI
+    "生成AI": {"生成AI": "seisei_ai", "ChatGPT": "chatgpt"},
+    "プロンプト": {"プロンプト": "prompt"},
+    # 参考の語（下の STAGE6_REFERENCE_TERMS）
+    "1 on 1": {"1 on 1": "one_on_one_space"},
+}
+# 「1 on 1」（空白あり）は語「1on1」の表記から外し、別の参考の語として持つ（設計書「『1on1』の表記の
+# 変更」2026-12-28、事後追加）。この検索は題名に文字列を含まない書誌を大量に返し、1 か月 500 件を
+# 超えて全件を取れない年がある。その年は参考の語だけが欠け、語「1on1」は 26 年そろう。
+STAGE6_REFERENCE_TERMS: tuple[str, ...] = ("1 on 1",)
+STAGE6_TERMS: tuple[str, ...] = tuple(
+    t for t in _STAGE6_VARIANT_KEYS if t not in STAGE6_REFERENCE_TERMS
+)
+STAGE6_VARIANTS: dict[str, tuple[str, ...]] = {
+    t: tuple(keys) for t, keys in _STAGE6_VARIANT_KEYS.items()
+}
+STAGE6_TERM_KEYS: dict[str, str] = {
+    v: k for keys in _STAGE6_VARIANT_KEYS.values() for v, k in keys.items()
+}
+# 16 語の後に参考の語を置く。
+STAGE6_SCOPE: tuple[tuple[str, str], ...] = tuple(
+    (STAGE6_CORPUS, t) for t in (*STAGE6_TERMS, *STAGE6_REFERENCE_TERMS)
+)
+STAGE6_SEARCHES: tuple[tuple[str, str, str], ...] = tuple(
+    (corpus, t, v) for corpus, t in STAGE6_SCOPE for v in STAGE6_VARIANTS[t]
+)
+# 英数字（ASCII）を含む第 6 段の表記。題名との照合で全角半角・大文字小文字を区別しない（``fold``）。
+# 書誌の題名は「ＳＮＳ」「Sns」のように書かれることがあり、文字列をそのまま探すと落ちるため。
+# 第 1〜5 段の語・表記は 1 つも入らない（照合は文字列そのまま）。
+STAGE6_FOLDED: frozenset[str] = frozenset(
+    v for v in STAGE6_TERM_KEYS if any(c.isascii() and c.isalnum() for c in v)
+)
 _RAW_KEYS: dict[str, str] = {
     **TERM_KEYS,
     **STAGE2_TERM_KEYS,
     **STAGE3_TERM_KEYS,
     **STAGE4_TERM_KEYS,
     **STAGE5_TERM_KEYS,
+    **STAGE6_TERM_KEYS,
 }
 # 書誌の追加項目（record_details）を読む検索: 対象語は図書・雑誌記事、第 2 段の語は図書。
 DETAIL_SCOPE: tuple[tuple[str, str], ...] = (
@@ -447,7 +513,20 @@ def ndc2(code: object) -> str | None:
     return s[:2] if len(s) >= 2 and s[:2].isdigit() else None
 
 
+def fold(text: str) -> str:
+    """全角半角（NFKC）と大文字小文字の違いを消した形。"""
+    return unicodedata.normalize("NFKC", text).casefold()
+
+
+def _match_form(title: str, term: str) -> tuple[str, str]:
+    """照合に使う (題名, 語)。``STAGE6_FOLDED`` の表記だけ ``fold`` を通す。ほかはそのまま。"""
+    if term in STAGE6_FOLDED:
+        return fold(title), fold(term)
+    return title, term
+
+
 def in_title(title: str, term: str) -> bool:
+    title, term = _match_form(title, term)
     return term in title
 
 
@@ -459,7 +538,7 @@ def counted(title: str, term: str) -> bool:
         return counts_as_target(title)
     if term in STAGE4_NO_DIGIT_BEFORE:
         return counts_unless_preceded_by(title, term, DIGITS)
-    return term in title
+    return in_title(title, term)
 
 
 def hit_rows(
@@ -490,7 +569,7 @@ def hit_rows(
                 "language": str(r["language"]),
                 "in_title": in_title(title, term),
                 "counted": counted(title, term),
-                "preceding_chars": "|".join(preceding_chars(title, term)),
+                "preceding_chars": "|".join(preceding_chars(*_match_form(title, term))),
                 "source": SOURCE,
             }
         )
@@ -518,10 +597,15 @@ def stage5_row(term: str, row: Mapping[str, object]) -> dict[str, object]:
     return {"corpus": row["corpus"], "term": term, "variant": row["term"], **rest}
 
 
+def stage6_row(term: str, row: Mapping[str, object]) -> dict[str, object]:
+    """表記で検索した行 → 第 6 段の表の行。形は第 5 段と同じ（語・表記の列。側は無い）。"""
+    return stage5_row(term, row)
+
+
 def stage4_term_rows(
     queries: Sequence[Mapping[str, object]], hits: Sequence[Mapping[str, object]]
 ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
-    """表記ごとの第 4 段・第 5 段の表 → 語の単位の (queries の行, 書誌の行)。``panel_rows`` に
+    """表記ごとの第 4〜6 段の表 → 語の単位の (queries の行, 書誌の行)。``panel_rows`` に
     渡せる形。
 
     同じ年に同じ書誌が 1 つの語の複数の表記に当たっても 1 回だけ数える（どれかの表記で数えて

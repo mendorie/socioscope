@@ -115,7 +115,7 @@ def mart(ctx: Context) -> StageResult:
                 term_queries, term_hits = ndl.stage4_term_rows(
                     ctx.tables.read_table(NDL_STAGE4_QUERIES_TABLE), hits4
                 )
-                rows += ndl.panel_rows(_only_stage4(term_queries), _only_stage4(term_hits), [])
+                rows += ndl.panel_rows(_only_new(term_queries), _only_new(term_hits), [])
             if NDL_STAGE5_QUERIES_TABLE in tables:
                 # 第 5 段の語: 数え方は第 4 段と同じ（表記をまとめ、同じ年の同じ書誌は 1 回）。
                 # api_hits / hits と NDC の綱別。第 1〜4 段と同じ語は無い。
@@ -128,6 +128,19 @@ def mart(ctx: Context) -> StageResult:
                     *ndl.stage4_term_rows(ctx.tables.read_table(NDL_STAGE5_QUERIES_TABLE), hits5),
                     [],
                 )
+            if NDL_STAGE6_QUERIES_TABLE in tables:
+                # 第 6 段の語: 数え方は第 4 段・第 5 段と同じ。api_hits / hits と NDC の綱別。
+                # 第 3 段の語でもある「心理的安全性」は第 3 段の行が同じキー・同じ値で既にあるので
+                # 足さない。
+                hits6 = (
+                    ctx.tables.read_table(NDL_STAGE6_HITS_TABLE)
+                    if NDL_STAGE6_HITS_TABLE in tables
+                    else []
+                )
+                term_queries, term_hits = ndl.stage4_term_rows(
+                    ctx.tables.read_table(NDL_STAGE6_QUERIES_TABLE), hits6
+                )
+                rows += ndl.panel_rows(_only_new(term_queries), _only_new(term_hits), [])
         else:
             skipped.append(f"{ndl.SOURCE}: staged tables missing (run stage)")
     if ctx.wants(trends.SOURCE):
@@ -170,6 +183,10 @@ NDL_STAGE4_QUERIES_TABLE = "staged/ndl/stage4_queries"  # queries の列 ＋ ter
 # 第 5 段（design「第 5 段」）。図書の 8 語。表記（variant）ごとに 1 行。側の列は無い。
 NDL_STAGE5_HITS_TABLE = "staged/ndl/stage5_title_hits"  # title_hits の列 ＋ variant
 NDL_STAGE5_QUERIES_TABLE = "staged/ndl/stage5_queries"  # queries の列 ＋ variant
+# 第 6 段（design「第 6 段」）。図書の 16 語と参考の語「1 on 1」。表記（variant）ごとに 1 行。
+# 側の列は無い。
+NDL_STAGE6_HITS_TABLE = "staged/ndl/stage6_title_hits"  # title_hits の列 ＋ variant
+NDL_STAGE6_QUERIES_TABLE = "staged/ndl/stage6_queries"  # queries の列 ＋ variant
 _NDL_MAX_FAILURES = 3
 _EARLIER_TERMS = frozenset((*ndl.TERMS, *ndl.STAGE2_TERMS, *ndl.STAGE3_TERMS))
 
@@ -182,7 +199,8 @@ def _not_in_stage1(rows: list[dict[str, object]]) -> list[dict[str, object]]:
     return [r for r in rows if r["term"] not in ndl.TERMS]
 
 
-def _only_stage4(rows: list[dict[str, object]]) -> list[dict[str, object]]:
+def _only_new(rows: list[dict[str, object]]) -> list[dict[str, object]]:
+    """第 4 段・第 6 段の語のうち、第 1〜3 段の語でもあるもの（行が既にある）を除く。"""
     return [r for r in rows if r["term"] not in _EARLIER_TERMS]
 
 
@@ -245,6 +263,11 @@ def _fetch_ndl(ctx: Context, written: list[str], skipped: list[str]) -> None:
         # 第 5 段: 図書の 8 語を表記ごとに検索する。第 4 段と同じく 1 つの検索の全部の年を取って
         # から次の検索へ進む。
         for corpus, _, variant in ndl.STAGE5_SEARCHES:
+            for year in ndl.YEARS:
+                _fetch_ndl_term_year(ctx, written, skipped, failures, corpus, variant, year)
+        # 第 6 段: 16 語と参考の語を表記ごとに検索する。進め方は第 5 段と同じ。第 3 段の語でもある
+        # 「心理的安全性」は raw にあるので取り直さない。
+        for corpus, _, variant in ndl.STAGE6_SEARCHES:
             for year in ndl.YEARS:
                 _fetch_ndl_term_year(ctx, written, skipped, failures, corpus, variant, year)
     except _StopSourceError:
@@ -382,6 +405,15 @@ def _stage_ndl(ctx: Context, written: list[str], skipped: list[str]) -> None:
             for variant_hits, variant_query in whole:
                 hits5.extend(ndl.stage5_row(term, r) for r in variant_hits)
                 queries5.append(ndl.stage5_row(term, variant_query))
+    # 第 6 段: 第 5 段と同じ決まり。第 3 段の語でもある「心理的安全性」は第 3 段の raw を読む。
+    hits6: list[dict[str, object]] = []
+    queries6: list[dict[str, object]] = []
+    for corpus, term in ndl.STAGE6_SCOPE:
+        for year in ndl.YEARS:
+            whole = _ndl_variants_year(ctx, skipped, corpus, ndl.STAGE6_VARIANTS[term], year)
+            for variant_hits, variant_query in whole:
+                hits6.extend(ndl.stage6_row(term, r) for r in variant_hits)
+                queries6.append(ndl.stage6_row(term, variant_query))
     for table, rows in (
         (NDL_HITS_TABLE, hits),
         (NDL_QUERIES_TABLE, queries),
@@ -395,6 +427,8 @@ def _stage_ndl(ctx: Context, written: list[str], skipped: list[str]) -> None:
         (NDL_STAGE4_QUERIES_TABLE, queries4),
         (NDL_STAGE5_HITS_TABLE, hits5),
         (NDL_STAGE5_QUERIES_TABLE, queries5),
+        (NDL_STAGE6_HITS_TABLE, hits6),
+        (NDL_STAGE6_QUERIES_TABLE, queries6),
     ):
         if rows:
             ctx.tables.write_table(table, rows)
