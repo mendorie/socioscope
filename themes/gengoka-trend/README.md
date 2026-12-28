@@ -60,7 +60,7 @@ uv run socioscope run gengoka-trend mart                         # パネルに 
 
 各 report の標準出力は同名の `.stdout.txt`、図は `reports/figures/r{1,...,8}_*.png`。
 
-note 記事（`docs/articles/2026-12-15-note-gengoka-trend.md`）用の図 8 枚 `reports/figures/note_*.png` は `uv run python -m theme_gengoka_trend.analysis.a20261217_note_figures` で作る（R1〜R8 の関数を import し、各 R の stdout の値と一致しなければ止まる。新しい推定なし。標準出力は `reports/2026-12-17-note-figures.stdout.txt`）。
+note 記事（3 part。`docs/articles/2026-12-15-note-gengoka-trend-part{1,2,3}-*.md`）用の図 `reports/figures/note_*.png` は `uv run python -m theme_gengoka_trend.analysis.a20261217_note_figures` で作る（R1〜R8 の関数を import し、各 R の stdout の値と一致しなければ止まる。新しい推定なし。標準出力は `reports/2026-12-17-note-figures.stdout.txt`）。
 
 出典: 国立国会図書館書誌データ（2026-12-13 に取得）を加工して作成。NDL サーチの API を使用。
 Data source: Google Trends (https://www.google.com/trends)
