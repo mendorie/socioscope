@@ -2037,6 +2037,125 @@ def gengoka_trend() -> Path:
     return note_save(fig, "2026-12-15-note-gengoka-trend.png")
 
 
+def _gengoka_books(terms: tuple[str, ...], start: int) -> dict[str, dict[int, int]]:
+    panel = pl.read_parquet(MARTS / "gengoka_trend_panel.parquet").filter(
+        (pl.col("corpus") == "books")
+        & (pl.col("segment") == "all")
+        & (pl.col("metric") == "hits")
+        & (pl.col("month") == 0)
+        & (pl.col("year") >= start)
+    )
+    out: dict[str, dict[int, int]] = {}
+    for term in terms:
+        rows = panel.filter(pl.col("term") == term).select("year", "value").sort("year")
+        out[term] = {int(y): int(v) for y, v in rows.iter_rows()}
+        assert (min(out[term]), max(out[term])) == (start, 2025), (term, out[term])
+    return out
+
+
+def gengoka_trend_part2() -> Path:
+    books = _gengoka_books(("語彙力", "言語化"), 2015)
+    goi, gen = books["語彙力"], books["言語化"]
+    assert (goi[2018], goi[2025], gen[2022], gen[2025]) == (33, 22, 2, 30), (goi, gen)
+    assert max(goi, key=lambda y: goi[y]) == 2018, goi
+
+    fig, bg = note_canvas()
+    note_title_block(
+        bg,
+        "「言語化」は、看板の掛け替えか",
+        "「語彙力」の本は減らないまま、「言語化」の本が増えていた",
+    )
+    ax = fig.add_axes([0.07, 0.11, 0.86, 0.50])
+    years = list(goi)
+    w = 0.38
+    ax.bar([y - w / 2 for y in years], [goi[y] for y in years], color=NOTE_NAVY, width=w)
+    ax.bar([y + w / 2 for y in years], [gen[y] for y in years], color=NOTE_ORANGE, width=w)
+    for y, v, dx in (
+        (2018, goi[2018], -w / 2),
+        (2025, goi[2025], -w / 2),
+        (2025, gen[2025], w / 2),
+    ):
+        ax.annotate(
+            f"{v}",
+            (y + dx, v),
+            xytext=(0, 6),
+            textcoords="offset points",
+            fontsize=15,
+            fontweight="bold",
+            color=NOTE_NAVY,
+            ha="center",
+        )
+    ax.set_xlim(2014.3, 2025.7)
+    ax.set_ylim(0, 44)
+    ax.set_xticks([2015, 2018, 2020, 2023, 2025])
+    ax.set_yticks([])
+    note_axes(ax)
+    note_tag(bg, 92, 470, "「語彙力」 2018 年 33 冊 → 22 冊")
+    note_tag(bg, 478, 470, "「言語化」 2022 年 2 冊 → 30 冊", accent=True)
+    bg.text(856, 480, "題名に語を含む図書の冊数", fontsize=14, color=NOTE_SUB, va="center")
+    bg.text(856, 458, "（右端は 2025 年、暫定）", fontsize=12, color=NOTE_SUB, va="center")
+    note_source(bg, "国立国会図書館書誌データを加工")
+    return note_save(fig, "2026-12-15-note-gengoka-trend-part2.png")
+
+
+def gengoka_trend_part3() -> Path:
+    books = _gengoka_books(("テレワーク", "生成AI", "言語化"), 2015)
+    tele, ai, gen = books["テレワーク"], books["生成AI"], books["言語化"]
+    assert (tele[2020], tele[2023], ai[2022], ai[2023], gen[2023], gen[2025]) == (
+        94,
+        10,
+        0,
+        152,
+        11,
+        30,
+    ), (tele, ai, gen)
+
+    fig, bg = note_canvas()
+    note_title_block(
+        bg,
+        "「言語化」は、なぜ注目されたのか",
+        "テレワークや生成 AI の本が増えた時期と並べ、次に来る言葉も予想した",
+    )
+    panels = (
+        (
+            "「テレワーク」の本",
+            tele,
+            NOTE_NAVY,
+            {2020: ("94 冊", "center"), 2023: ("10 冊", "left")},
+        ),
+        ("「生成 AI」の本", ai, NOTE_NAVY, {2023: ("152 冊", "right"), 2025: ("216 冊", "center")}),
+        ("「言語化」の本", gen, NOTE_ORANGE, {2023: ("11 冊", "right"), 2025: ("30 冊", "center")}),
+    )
+    assert ai[2025] == 216, ai
+    for k, (name, series, color, marks) in enumerate(panels):
+        ax = fig.add_axes([0.06 + 0.31 * k, 0.11, 0.27, 0.44])
+        years = list(series)
+        ax.bar(years, [series[y] for y in years], color=color, width=0.72)
+        top = max(series.values())
+        for y, (label, ha) in marks.items():
+            ax.annotate(
+                label,
+                (y, series[y]),
+                xytext=({"center": 0, "left": -10, "right": 10}[ha], 6),
+                textcoords="offset points",
+                fontsize=14,
+                fontweight="bold",
+                color=NOTE_NAVY,
+                ha=ha,
+            )
+        ax.set_xlim(2014.2, 2025.8)
+        ax.set_ylim(0, top * 1.22)
+        ax.set_xticks([2015, 2020, 2023, 2025])
+        ax.set_yticks([])
+        note_axes(ax)
+        note_tag(bg, 80 + 397 * k, 440, name, accent=color == NOTE_ORANGE)
+    bg.text(
+        64, 18, "題名に語を含む図書の冊数（2025 年は暫定）", fontsize=12, color=NOTE_SUB, ha="left"
+    )
+    note_source(bg, "国立国会図書館書誌データを加工")
+    return note_save(fig, "2026-12-15-note-gengoka-trend-part3.png")
+
+
 if __name__ == "__main__":
     for p in (
         growth_fertility(),
@@ -2060,5 +2179,7 @@ if __name__ == "__main__":
         crime_japan_part4(),
         crime_japan_part5(),
         gengoka_trend(),
+        gengoka_trend_part2(),
+        gengoka_trend_part3(),
     ):
         print(p)
