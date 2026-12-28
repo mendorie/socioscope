@@ -16,6 +16,7 @@ from theme_gengoka_trend.pipeline import (
     NDL_STAGE4_HITS_TABLE,
     NDL_STAGE4_QUERIES_TABLE,
     NDL_STAGE5_QUERIES_TABLE,
+    NDL_STAGE6_QUERIES_TABLE,
     NDL_TOTALS_TABLE,
     PANEL_TABLE,
     THEME,
@@ -83,7 +84,10 @@ def put_earlier_raw(ctx: Context) -> None:
             if term not in ndl.TERMS:
                 put_raw(ctx, "books", term, year, response(0))
         # 第 5 段の検索も 0 件で置く（第 4 段の取得・stage だけを見るため）。
-        for corpus, _, variant in ndl.STAGE5_SEARCHES:
+        for corpus, _, variant in (
+            *ndl.STAGE5_SEARCHES,
+            *(s for s in ndl.STAGE6_SEARCHES if s[2] not in ndl.STAGE3_TERMS),
+        ):
             put_raw(ctx, corpus, variant, year, response(0))
     put_raw(
         ctx,
@@ -377,6 +381,7 @@ def test_stage_writes_the_stage4_tables_one_row_per_variant() -> None:
         NDL_STAGE4_HITS_TABLE,
         NDL_STAGE4_QUERIES_TABLE,
         NDL_STAGE5_QUERIES_TABLE,
+        NDL_STAGE6_QUERIES_TABLE,
     }
     hits3, hits4 = (
         ctx.tables.read_table(t) for t in (NDL_STAGE3_HITS_TABLE, NDL_STAGE4_HITS_TABLE)

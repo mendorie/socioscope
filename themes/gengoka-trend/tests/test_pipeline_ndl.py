@@ -25,7 +25,11 @@ def responses(overrides: dict[str, bytes] | None = None) -> dict[str, bytes]:
             out[ndl.url(ndl.STAGE2_CORPUS, term, year)] = response(0)
         for term in ndl.STAGE3_TERMS:
             out[ndl.url(ndl.STAGE3_CORPUS, term, year)] = response(0)
-        for corpus, _, variant in (*ndl.STAGE4_SEARCHES, *ndl.STAGE5_SEARCHES):
+        for corpus, _, variant in (
+            *ndl.STAGE4_SEARCHES,
+            *ndl.STAGE5_SEARCHES,
+            *ndl.STAGE6_SEARCHES,
+        ):
             out[ndl.url(corpus, variant, year)] = response(0)
     out.update(overrides or {})
     return out
@@ -71,7 +75,9 @@ def test_fetch_stage_mart_count_titles_and_keep_the_denominator() -> None:
     n_requests += len(ndl.YEARS) * (len(ndl.STAGE4_SEARCHES) - 1)
     # ＋ 第 5 段（図書の 12 の検索 × 26 年）312 回
     n_requests += len(ndl.YEARS) * len(ndl.STAGE5_SEARCHES)
-    assert n_requests == 312 + 104 + 260 + 962 + 312
+    # ＋ 第 6 段（26 の検索のうち第 3 段に無い 25 × 26 年）650 回
+    n_requests += len(ndl.YEARS) * (len(ndl.STAGE6_SEARCHES) - 1)
+    assert n_requests == 312 + 104 + 260 + 962 + 312 + 650
     assert len(fetched.written) == len(fetcher.requested) == n_requests and fetched.skipped == ()
     assert all(r.license == ndl.LICENSE and r.theme == THEME for r in ctx.raw.records())
     assert set(staged.written) >= {NDL_HITS_TABLE, NDL_QUERIES_TABLE, NDL_TOTALS_TABLE}

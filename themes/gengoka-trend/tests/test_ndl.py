@@ -486,3 +486,139 @@ def test_stage4_term_rows_also_merge_the_stage5_variants() -> None:
         ("聞く力", 2013, 0, 0),
     ]
     assert [(h["bib_id"], h["counted"]) for h in term_hits] == [("b1", True), ("b2", True)]
+
+
+# ---- 第 6 段: 図書の 16 語（表記のゆれごとに検索、26 の表記。側の区別・除外の規則なし）
+
+
+def test_every_stage6_variant_has_a_raw_key_and_only_one_reads_an_earlier_raw() -> None:
+    variants = [v for vs in ndl.STAGE6_VARIANTS.values() for v in vs]
+    assert set(ndl.STAGE6_TERM_KEYS) == set(variants) and len(variants) == 26
+    names = [ndl.raw_name("books", v, 2020) for v in variants]
+    assert len(set(names)) == 26 and all(n.isascii() and " " not in n for n in names)
+    assert ndl.raw_name("books", "1 on 1", 2020) == "books_one_on_one_space_2020.xml"
+    assert ndl.raw_name("books", "SNS", 2012, 3) == "books_sns_2012_m03.xml"
+    assert ndl.raw_name("books", "生成AI", 2023) == "books_seisei_ai_2023.xml"
+    # 「心理的安全性」は第 3 段の語でもあり、同じ鍵 = 同じ raw を読む。ほかは第 1〜5 段のどの
+    # 語・表記・鍵とも重ならない。
+    earlier = {
+        **ndl.TERM_KEYS,
+        **ndl.STAGE2_TERM_KEYS,
+        **ndl.STAGE3_TERM_KEYS,
+        **ndl.STAGE4_TERM_KEYS,
+        **ndl.STAGE5_TERM_KEYS,
+    }
+    assert set(variants) & set(earlier) == {"心理的安全性"}
+    assert ndl.STAGE6_TERM_KEYS["心理的安全性"] == ndl.STAGE3_TERM_KEYS["心理的安全性"]
+    mine = {v: k for v, k in ndl.STAGE6_TERM_KEYS.items() if v != "心理的安全性"}
+    assert not set(mine.values()) & {*earlier.values(), "total"}
+    assert ndl.STAGE6_VARIANTS["1on1"] == ("1on1", "ワンオンワン")
+    assert ndl.STAGE6_REFERENCE_TERMS == ("1 on 1",) and "1 on 1" not in ndl.STAGE6_TERMS
+    assert set(ndl.STAGE6_TERMS) & {
+        *ndl.TERMS,
+        *ndl.STAGE2_TERMS,
+        *ndl.STAGE3_TERMS,
+        *ndl.STAGE4_TERMS,
+        *ndl.STAGE5_TERMS,
+    } == {"心理的安全性"}
+    assert ndl.TERMS == ("言語化", "見える化", "可視化", "メタ認知", "自己肯定感")
+    assert len(ndl.STAGE3_TERMS) == 12 and len(ndl.STAGE4_SEARCHES) == 38
+    assert len(ndl.STAGE5_SEARCHES) == 12
+    assert ndl.raw_name("books", "待つ", 2020) == "books_matsu_2020.xml"
+    assert not set(ndl.STAGE6_TERMS) & {t for _, t in ndl.DETAIL_SCOPE}
+
+
+def test_stage6_url_quotes_a_variant_with_spaces_as_one_phrase() -> None:
+    q = urllib.parse.parse_qs(urllib.parse.urlsplit(ndl.url("books", "1 on 1", 2020)).query)
+
+    assert q["query"][0].startswith('title="1 on 1" AND from="2020-01-01"')
+
+
+def test_stage6_variants_of_one_term_do_not_contain_each_other() -> None:
+    for variants in ndl.STAGE6_VARIANTS.values():
+        for a in variants:
+            assert not [b for b in variants if a != b and ndl.fold(a) in ndl.fold(b)]
+
+
+def test_the_folded_variants_are_the_stage6_variants_with_ascii_letters_or_digits() -> None:
+    assert {"1on1", "1 on 1", "SNS", "生成AI", "ChatGPT"} == ndl.STAGE6_FOLDED
+    earlier = {
+        *ndl.TERM_KEYS,
+        *ndl.STAGE2_TERM_KEYS,
+        *ndl.STAGE3_TERM_KEYS,
+        *ndl.STAGE4_TERM_KEYS,
+        *ndl.STAGE5_TERM_KEYS,
+    }
+    assert not ndl.STAGE6_FOLDED & earlier
+
+
+def test_fold_ignores_width_and_case() -> None:
+    assert ndl.fold("ＳＮＳ") == ndl.fold("Sns") == ndl.fold("SNS") == "sns"
+    assert ndl.fold("１　ｏｎ　１") == "1 on 1"
+    assert ndl.fold("推しの子") == "推しの子"
+
+
+def test_stage6_alphanumeric_variants_match_whatever_the_width_or_case_of_the_title() -> None:
+    titles = (
+        "SNSの教科書",
+        "ＳＮＳの教科書",
+        "Sns疲れ",
+        "snsとわたし",
+        "ソーシャルメディア論",
+        "１ｏｎ１ミーティング",
+        "1 ON 1",
+        "生成ＡＩ入門",
+        "chatGPT活用",
+    )
+    records = ndl.parse(response(9, *(record(f"R6-{i}", t) for i, t in enumerate(titles)))).records
+
+    def counted(variant: str) -> list[bool]:
+        rows = ndl.hit_rows("books", variant, 2020, records)
+        assert [r["in_title"] for r in rows] == [r["counted"] for r in rows]
+        assert [r["title"] for r in rows] == list(titles)  # 題名の列は元のまま
+        return [bool(r["counted"]) for r in rows]
+
+    t, f = True, False
+    assert counted("SNS") == [t, t, t, t, f, f, f, f, f]
+    assert counted("1on1") == [f, f, f, f, f, t, f, f, f]
+    assert counted("1 on 1") == [f, f, f, f, f, f, t, f, f]
+    assert counted("生成AI") == [f, f, f, f, f, f, f, t, f]
+    assert counted("ChatGPT") == [f, f, f, f, f, f, f, f, t]
+    assert [r["preceding_chars"] for r in ndl.hit_rows("books", "SNS", 2020, records)][:5] == [
+        "",
+        "",
+        "",
+        "",
+        "",
+    ]
+    assert ndl.in_title("ＳＮＳ", "SNS") and ndl.counted("ＳＮＳ", "SNS")
+
+
+def test_the_terms_of_stages_1_to_5_and_the_other_stage6_variants_still_match_exactly() -> None:
+    # 第 1〜5 段の語と、第 6 段の英数字を含まない表記は、文字列がそのまま題名にあるときだけ数える。
+    assert not ndl.counted("ﾌｨｰﾄﾞﾊﾞｯｸ", "フィードバック")
+    assert ndl.counted("フィードバック入門", "フィードバック")
+    assert not ndl.counted("１分で話せ", "1分で") and ndl.counted("１分で話せ", "１分で")
+    assert not ndl.counted("11分で", "1分で")
+    assert not ndl.counted("多言語化", "言語化") and ndl.counted("言語化", "言語化")
+    assert not ndl.in_title("ﾒﾀ認知", "メタ認知")
+
+
+def test_stage6_row_swaps_the_variant_for_the_term_and_adds_no_group() -> None:
+    row = {
+        "corpus": "books",
+        "term": "ChatGPT",
+        "year": 2023,
+        "api_hits": 1,
+        "source": "ndl_search",
+    }
+
+    assert ndl.stage6_row("生成AI", row) == {
+        "corpus": "books",
+        "term": "生成AI",
+        "variant": "ChatGPT",
+        "year": 2023,
+        "api_hits": 1,
+        "source": "ndl_search",
+    }
+    assert list(ndl.stage6_row("生成AI", row))[:3] == ["corpus", "term", "variant"]
