@@ -2062,8 +2062,8 @@ def gengoka_trend_part2() -> Path:
     fig, bg = note_canvas()
     note_title_block(
         bg,
-        "「言語化」は、看板の掛け替えか",
-        "「語彙力」の本は減らないまま、「言語化」の本が増えていた",
+        "「言語化」の流行は、なぜ起きたのか",
+        "「語彙力」の本も出続けるなかで、「言語化」の本が増えていた",
     )
     ax = fig.add_axes([0.07, 0.11, 0.86, 0.50])
     years = list(goi)
@@ -2099,34 +2099,33 @@ def gengoka_trend_part2() -> Path:
 
 
 def gengoka_trend_part3() -> Path:
-    books = _gengoka_books(("テレワーク", "生成AI", "言語化"), 2015)
-    tele, ai, gen = books["テレワーク"], books["生成AI"], books["言語化"]
-    assert (tele[2020], tele[2023], ai[2022], ai[2023], gen[2023], gen[2025]) == (
-        94,
-        10,
-        0,
-        152,
+    books = _gengoka_books(("自己肯定感", "言語化", "問い"), 2015)
+    koutei, gen, toi = books["自己肯定感"], books["言語化"], books["問い"]
+    assert (koutei[2021], koutei[2024], gen[2023], gen[2025], toi[2025]) == (
+        41,
+        13,
         11,
         30,
-    ), (tele, ai, gen)
+        81,
+    ), (koutei, gen, toi)
+    assert max(koutei, key=lambda y: koutei[y]) == 2021, koutei
 
     fig, bg = note_canvas()
     note_title_block(
         bg,
-        "「言語化」は、なぜ注目されたのか",
-        "テレワークや生成 AI の本が増えた時期と並べ、次に来る言葉も予想した",
+        "「言語化」の次に来る言葉は何か",
+        "前に流行った言葉と、いま増えている言葉を並べて予想した",
     )
     panels = (
         (
-            "「テレワーク」の本",
-            tele,
+            "「自己肯定感」の本",
+            koutei,
             NOTE_NAVY,
-            {2020: ("94 冊", "center"), 2023: ("10 冊", "left")},
+            {2021: ("41 冊", "center"), 2025: (f"{koutei[2025]} 冊", "center")},
         ),
-        ("「生成 AI」の本", ai, NOTE_NAVY, {2023: ("152 冊", "right"), 2025: ("216 冊", "center")}),
         ("「言語化」の本", gen, NOTE_ORANGE, {2023: ("11 冊", "right"), 2025: ("30 冊", "center")}),
+        ("「問い」の本", toi, NOTE_NAVY, {2025: ("81 冊", "center")}),
     )
-    assert ai[2025] == 216, ai
     for k, (name, series, color, marks) in enumerate(panels):
         ax = fig.add_axes([0.06 + 0.31 * k, 0.11, 0.27, 0.44])
         years = list(series)
