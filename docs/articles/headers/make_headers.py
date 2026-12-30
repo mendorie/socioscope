@@ -2113,7 +2113,7 @@ def gengoka_trend_part3() -> Path:
     fig, bg = note_canvas()
     note_title_block(
         bg,
-        "「言語化」の次に来る言葉は何か",
+        "「言語化」の次に流行る言葉は何か",
         "前に流行った言葉と、いま増えている言葉を並べて予想した",
     )
     panels = (
